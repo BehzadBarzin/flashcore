@@ -1,0 +1,145 @@
+# src/main/resources/application.yml
+spring:
+  application:
+    name: api-gateway
+
+  # Virtual threads: NOT enabled for the gateway.
+  # Spring WebFlux runs on Netty event loops (not servlet threads).
+  # Virtual threads are a JVM feature layered on top of OS threads;
+  # they benefit BLOCKING operations. Netty is already non-blocking —
+  # virtual threads would add overhead without benefit.
+  # Enabling virtual threads on a WebFlux app is a no-op at best,
+  # confusing at worst (Netty still uses its event loop threads).
+  threads:
+    virtual:
+      enabled: false
+
+  cloud:
+    vault:
+      host: ${VAULT_HOST:vault}
+      port: 8200
+      scheme: http
+      authentication: TOKEN
+      token: ${VAULT_TOKEN:flashcore-root-token}
+      kv:
+        enabled: true
+        backend: secret
+        default-context: flashcore/gateway
+      fail-fast: true
+
+    consul:
+      host: ${CONSUL_HOST:consul}
+      port: 8500
+      discovery:
+        enabled: true
+        instance-id: ${spring.application.name}:${server.port}
+        health-check-path: /actuator/health
+        health-check-interval: 10s
+
+    gateway:
+      # Enable service discovery-based routing.
+      # lb://order-service resolves to Consul-registered instances of order-service.
+      # Spring Cloud LoadBalancer performs round-robin across healthy instances.
+      discovery:
+        locator:
+          enabled: false  # Disable auto-generated routes; we define routes explicitly
+          lower-case-service-id: true
+
+      # Global timeouts: applied to every route unless overridden
+      httpclient:
+        connect-timeout: 5000   # 5 seconds to establish connection to upstream
+        response-timeout: 30s   # 30 seconds for upstream to complete response
+        # pool settings for the Netty HTTP client used to call upstream services
+        pool:
+          max-connections: 500  # Max concurrent connections to all upstream services combined
+          acquire-timeout: 45000
+
+      # Default filters applied to EVERY route
+      default-filters:
+        # Retry: retry failed requests (connection errors, 502/503) up to 3 times
+        # with exponential backoff. Statuses 502/503/504 indicate transient failures.
+        # IMPORTANT: only retry idempotent methods (GET, HEAD, OPTIONS, not POST/PUT)
+        # to avoid duplicate order creation or payment processing.
+        - name: Retry
+          args:
+            retries: 3
+            statuses: BAD_GATEWAY,SERVICE_UNAVAILABLE,GATEWAY_TIMEOUT
+            methods: GET,HEAD,OPTIONS
+            backoff:
+              firstBackoff: 50ms
+              maxBackoff: 500ms
+              factor: 2
+              basedOnPreviousValue: false
+
+  # Reactive Redis for rate limiting
+  data:
+    redis:
+      host: ${REDIS_HOST:redis}
+      port: 6379
+      password: ${redis.password:redis_secret}
+      lettuce:
+        pool:
+          max-active: 16
+          max-idle: 8
+          min-idle: 2
+
+server:
+  port: 8080
+
+flashcore:
+  jwt:
+    # Injected from Vault — same secret as auth-service uses to SIGN tokens
+    # Gateway uses it to VERIFY tokens. Must be identical.
+    secret: ${jwt.secret}
+
+  rate-limit:
+    # Token bucket algorithm:
+    # replenish-rate: tokens added per second
+    # burst-capacity: maximum tokens in the bucket (allows short bursts)
+    # A user with replenish-rate=10 and burst-capacity=20 can make 20 rapid
+    # requests, then is limited to 10/second thereafter.
+    default-replenish-rate: 10      # 10 requests/second steady state
+    default-burst-capacity: 20      # 20 requests burst allowed
+    flash-sale-replenish-rate: 50   # Higher limit during flash sale events
+    flash-sale-burst-capacity: 100
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,gateway
+  endpoint:
+    health:
+      show-details: always
+  otlp:
+    metrics:
+      export:
+        url: http://${OTEL_COLLECTOR_HOST:otel-collector}:4318/v1/metrics
+        step: 15s
+  tracing:
+    sampling:
+      probability: 0.1  # 10% trace sampling in production (100% is too expensive at edge)
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      order-service:
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 5
+        # Open circuit when >50% of last 10 calls fail
+        failureRateThreshold: 50
+        # Stay open for 10 seconds before trying again (half-open state)
+        waitDurationInOpenState: 10s
+        permittedNumberOfCallsInHalfOpenState: 3
+      auth-service:
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 5
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s
+        permittedNumberOfCallsInHalfOpenState: 3
+      product-service:
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 5
+        failureRateThreshold: 60
+        waitDurationInOpenState: 15s
+        permittedNumberOfCallsInHalfOpenState: 3

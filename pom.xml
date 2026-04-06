@@ -23,6 +23,7 @@
 
 	<modules>
 		<module>services/auth-service</module>
+		<module>services/api-gateway</module>
 	</modules>
 
 	<properties>

@@ -1,0 +1,158 @@
+<!-- src/main/resources/logback-spring.xml
+
+     Why logback-spring.xml instead of logback.xml?
+     The -spring suffix tells Spring Boot's logging infrastructure to load this
+     file instead of Logback loading it directly. This matters for two reasons:
+       1. <springProperty> works: ${spring.application.name} is resolved from the
+          Spring Environment, which is not available during a raw Logback init.
+       2. <springProfile> works: sections can be conditionally activated based on
+          the active Spring profile (e.g., local vs prod).
+
+     Without this file, the gateway still logs to the console via Spring Boot's
+     default pattern, but:
+       - Loki4j is on the classpath with no configuration → it never ships a single
+         log line to Loki → the LGTM stack receives no gateway logs → no Grafana
+         dashboards, no alerting on gateway errors, no correlation between gateway
+         access logs and downstream service traces.
+       - traceId/spanId are not injected into log lines → logs cannot be correlated
+         with Tempo traces → distributed debugging becomes manual and slow.
+-->
+<configuration>
+
+    <!-- Pull values from Spring's Environment rather than system properties.
+         spring.application.name = "api-gateway" (set in application.yaml).
+         loki.url is injected by Vault at startup; defaultValue is used locally
+         when Vault is not running (e.g., running tests without Docker). -->
+    <springProperty scope="context" name="appName" source="spring.application.name"/>
+    <springProperty scope="context" name="loki_url"
+                    source="loki.url" defaultValue="http://loki:3100"/>
+
+    <!-- ── Console Appender ──────────────────────────────────────────────────
+         Human-readable format for local development.
+         The [traceId=%X{traceId}] MDC fields are populated by Micrometer Tracing
+         (via the micrometer-tracing-bridge-otel bridge). Every log line within a
+         request automatically carries the active trace and span IDs, so you can
+         copy a traceId from a log line and paste it directly into Tempo's search. -->
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} [traceId=%X{traceId},spanId=%X{spanId}] - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!-- ── Loki4j Appender ───────────────────────────────────────────────────
+         Ships structured log lines to Loki over HTTP in batches.
+
+         Why batch instead of sending each log line immediately?
+         At gateway scale (thousands of requests per second), each request produces
+         multiple log lines (access log + filter logs). Sending each line as an
+         individual HTTP request to Loki would be catastrophic:
+           - 10,000 rps × 2 log lines = 20,000 HTTP requests/second TO LOKI
+           - Loki is not designed for this; it would fall over
+         Batching groups 1,000 lines into a single HTTP push, reducing Loki's
+         ingest load by 1,000×. Lines are sent either when the batch is full
+         OR when batchTimeoutMs elapses — whichever comes first.
+
+         Fail-open behaviour: if Loki is unreachable, Loki4j drops log lines
+         rather than blocking or throwing an exception. This is the correct choice
+         for a gateway — a Loki outage must NEVER degrade request throughput. -->
+    <appender name="LOKI" class="com.github.loki4j.logback.Loki4jAppender">
+        <http>
+            <url>${loki_url}/loki/api/v1/push</url>
+        </http>
+        <format>
+            <label>
+                <!-- Labels become Loki stream selectors — keep them LOW cardinality.
+                     High-cardinality values (userId, traceId, path) must go in the
+                     log LINE, not as labels. Every unique label combination creates
+                     a new Loki stream; millions of streams exhaust Loki's memory and
+                     make queries slow.
+
+                     Good labels: app name, log level, host (bounded set of values).
+                     Bad labels: userId (unbounded), requestId (unique per request). -->
+                <pattern>app=${appName},level=%level,host=${HOSTNAME}</pattern>
+            </label>
+            <message>
+                <!-- Structured JSON log line. Grafana can extract individual fields
+                     for filtering: {app="api-gateway"} | json | traceId="abc123"
+                     The traceId field links this log line to the distributed trace
+                     in Tempo — this is the bridge between logs and traces in the
+                     LGTM stack. Without it, you see an error log but cannot jump
+                     to the trace to see WHY it failed. -->
+                <pattern>{"timestamp":"%d{yyyy-MM-dd'T'HH:mm:ss.SSSZ}","level":"%level","logger":"%logger","traceId":"%X{traceId}","spanId":"%X{spanId}","thread":"%thread","message":"%message"}</pattern>
+            </message>
+            <sortByTime>true</sortByTime>
+        </format>
+        <batchMaxItems>1000</batchMaxItems>
+        <batchTimeoutMs>5000</batchTimeoutMs>
+    </appender>
+
+    <!-- ── Async Wrapper ─────────────────────────────────────────────────────
+         Wraps the LOKI appender in an async queue so that log-line batching
+         never touches the Netty event loop thread.
+
+         Why does this matter more for the gateway than for other services?
+         The gateway runs on Netty's event loop threads — a small, fixed pool
+         (typically numCPUs × 2 threads). If ANY operation on the event loop
+         thread blocks — even briefly to enqueue a log line into Loki4j's
+         internal buffer — it can stall ALL concurrent requests sharing that
+         thread. The async wrapper ensures log calls return immediately by
+         handing the log event off to a separate dedicated queue.
+
+         neverBlock=true: if the async queue fills up (10,000 entries), the log
+         line is dropped silently rather than the event loop thread waiting.
+         Dropped log lines are far less harmful than a blocked event loop. -->
+    <appender name="ASYNC_LOKI" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="LOKI"/>
+        <queueSize>10000</queueSize>
+        <neverBlock>true</neverBlock>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="ASYNC_LOKI"/>
+    </root>
+
+    <!-- ── Noise Reduction ───────────────────────────────────────────────────
+         These packages are excessively chatty at INFO level. Suppressing them
+         keeps the log volume manageable and Loki's ingest load low.
+
+         Netty: logs channel lifecycle events (connect, disconnect, buffer allocations)
+         at INFO — not useful in production, generates thousands of lines per minute
+         under load.
+
+         Spring Cloud Gateway: logs full route predicate evaluation at DEBUG/TRACE,
+         but also some INFO-level route resolution noise we don't need.
+
+         Resilience4j: logs state transitions (CLOSED → OPEN → HALF_OPEN) at INFO,
+         which IS useful. We keep it at INFO intentionally so circuit breaker trips
+         are always visible in Loki.
+
+         Lettuce (Redis client): logs connection pool events and command execution
+         at DEBUG. At INFO it is quiet enough to leave at INFO.
+
+         Spring Cloud LoadBalancer: logs service instance selection at DEBUG,
+         but also periodic "no instances available" warnings at WARN — those are
+         important and we want to see them, so we set WARN not ERROR. -->
+    <logger name="io.netty" level="WARN"/>
+    <logger name="reactor.netty" level="WARN"/>
+    <logger name="org.springframework.cloud.gateway" level="WARN"/>
+    <logger name="org.springframework.cloud.loadbalancer" level="WARN"/>
+    <logger name="io.lettuce" level="WARN"/>
+
+    <!-- Keep Resilience4j circuit breaker transitions visible at INFO.
+         A circuit opening (CLOSED→OPEN) means a downstream service is failing —
+         this is always worth logging. Without this line it would inherit WARN
+         from a parent logger override and circuit open events would be lost. -->
+    <logger name="io.github.resilience4j" level="INFO"/>
+
+    <!-- Enable Spring Security filter chain DEBUG logging in the debug-security
+         profile. Useful when debugging auth header injection issues locally without
+         changing any source code — just activate the profile:
+         -Dspring.profiles.active=debug-security -->
+    <springProfile name="debug-security">
+        <logger name="org.springframework.security" level="DEBUG"/>
+        <logger name="com.flashcore.gateway.filter" level="DEBUG"/>
+    </springProfile>
+
+</configuration>
+

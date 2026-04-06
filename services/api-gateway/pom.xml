@@ -1,0 +1,188 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.flashcore</groupId>
+        <artifactId>flashcore-parent</artifactId>
+        <version>0.0.1-SNAPSHOT</version>
+        <relativePath>../../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>api-gateway</artifactId>
+    <name>FlashCore API Gateway</name>
+
+    <dependencies>
+        <!--
+            spring-boot-starter-webflux is the reactive web starter.
+            CRITICAL: Do NOT include spring-boot-starter-web here.
+            spring-boot-starter-web starts Tomcat (servlet container).
+            spring-cloud-starter-gateway requires WebFlux/Netty.
+            Including both causes a startup exception:
+            "Spring MVC found on classpath, which is incompatible with Spring Cloud Gateway"
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webflux</artifactId>
+        </dependency>
+
+        <!-- Spring Cloud Gateway: routing, predicates, filters, load balancing -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-gateway</artifactId>
+        </dependency>
+
+        <!-- Consul: service discovery so Gateway resolves "order-service"
+             to its actual IP:port via lb://order-service routing scheme -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-consul-discovery</artifactId>
+        </dependency>
+
+        <!-- Resilience4j circuit breaker for reactive routes.
+             Why resilience4j over Hystrix?
+             Hystrix is in maintenance mode since 2018. Resilience4j is native to
+             the Spring Cloud 2020+ stack, supports reactive flows natively,
+             and provides better metrics integration with Micrometer. -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-circuitbreaker-reactor-resilience4j</artifactId>
+        </dependency>
+
+        <!--
+            Spring Security WebFlux: provides @EnableWebFluxSecurity, ServerHttpSecurity,
+            and SecurityWebFilterChain — the reactive equivalents of the servlet-based
+            @EnableWebSecurity and HttpSecurity.
+
+            Why is this needed if we're not doing JWT validation in Spring Security?
+            Without this dependency, there are no Security beans on the classpath at all.
+            Spring Boot's WebFlux auto-configuration then falls back to a default setup
+            that enables HTTP Basic authentication on every endpoint — which would reject
+            all API calls that don't include a Basic Auth header.
+
+            The starter brings in spring-security-config (contains ServerHttpSecurity,
+            @EnableWebFluxSecurity) and spring-security-web (contains SecurityWebFilterChain).
+            SecurityConfig uses these to explicitly disable CSRF, Basic auth, and form login,
+            and permit all exchanges — leaving all auth decisions to JwtAuthenticationFilter.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security</artifactId>
+        </dependency>
+
+        <!-- Redis: reactive client for rate limiting.
+             We use Lettuce (the default reactive Redis client in Spring Data Redis).
+             Jedis is synchronous and NOT suitable for reactive applications —
+             it would block the Netty event loop thread while waiting for Redis responses. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis-reactive</artifactId>
+        </dependency>
+
+        <!-- JWT validation — same JJWT 0.12.x as auth-service -->
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-impl</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-jackson</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- Vault for JWT secret injection -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-vault-config</artifactId>
+        </dependency>
+
+        <!-- Actuator, Micrometer, OTel (same as auth-service) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-otlp</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-tracing-bridge-otel</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-exporter-otlp</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.github.loki4j</groupId>
+            <artifactId>loki-logback-appender</artifactId>
+        </dependency>
+
+        <!-- Lombok -->
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- Test dependencies -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.projectreactor</groupId>
+            <artifactId>reactor-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!--
+            WireMock standalone: in-process HTTP mock server for integration tests.
+            wiremock-standalone bundles all dependencies (Jackson, Jetty, etc.) into
+            a single JAR to avoid classpath conflicts with Spring Boot's managed versions.
+            The non-standalone artifact (wiremock) requires manually aligning all
+            transitive dependency versions — standalone eliminates that risk.
+
+            Package: com.github.tomakehurst.wiremock (the public API has not changed
+            despite the Maven groupId moving from com.github.tomakehurst to org.wiremock
+            in version 3.x — imports still use the original package name).
+        -->
+        <dependency>
+            <groupId>org.wiremock</groupId>
+            <artifactId>wiremock-standalone</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!--
+            Testcontainers GenericContainer: used in GatewayRoutingIntegrationTest
+            to spin up a real Redis 7 container for rate-limiter integration testing.
+            The ozimov embedded-redis library is kept for the unit-level filter tests
+            (RateLimitingFilterTest) which do not need Testcontainers.
+        -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- Embedded Redis for rate limiter unit tests (RateLimitingFilterTest) -->
+        <dependency>
+            <groupId>it.ozimov</groupId>
+            <artifactId>embedded-redis</artifactId>
+            <version>0.7.3</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>
