@@ -1,0 +1,634 @@
+# docker-compose.yml
+# Located at: flashcore/docker-compose.yml
+#
+# Usage:
+#   Start all:     docker compose up -d
+#   Stop all:      docker compose down
+#   Destroy data:  docker compose down -v
+#   View logs:     docker compose logs -f <service-name>
+#   Health check:  docker compose ps
+
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# NETWORKS
+# ─────────────────────────────────────────────────────────────────────────────
+# A single bridge network gives all containers DNS resolution by service name.
+# "flashcore-net" means any container can reach postgres-main as "postgres-main"
+# without knowing its IP address. This mirrors how Kubernetes Service DNS works.
+networks:
+  flashcore-net:
+    driver: bridge
+
+# ─────────────────────────────────────────────────────────────────────────────
+# VOLUMES
+# ─────────────────────────────────────────────────────────────────────────────
+# Named volumes survive "docker compose down" but are deleted with "docker compose down -v".
+# This lets developers keep database state between restarts without requiring
+# bind mounts (which have permission issues on Linux/Windows WSL).
+volumes:
+  postgres-main-data:
+  postgres-shard0-data:
+  postgres-shard1-data:
+  postgres-shard2-data:
+  redis-data:
+  mongodb-data:
+  kafka-broker0-data:
+  kafka-broker1-data:
+  kafka-broker2-data:
+  loki-data:
+  tempo-data:
+  mimir-data:
+  grafana-data:
+  vault-data:
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SHARED HEALTHCHECK DEFAULTS
+# ─────────────────────────────────────────────────────────────────────────────
+# x-postgres-healthcheck is a YAML anchor (reusable fragment).
+# PostgreSQL takes 2-5 seconds to be ready after the container starts.
+# Without a healthcheck, dependent services start too early and fail with
+# "connection refused", producing misleading error messages.
+x-postgres-healthcheck: &postgres-healthcheck
+  test: ["CMD-SHELL", "pg_isready -U postgres"]
+  interval: 10s
+  timeout: 5s
+  retries: 5
+  start_period: 30s
+
+services:
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # POSTGRESQL — MAIN DATABASE
+  # Hosts: auth_db, product_db, inventory_db
+  # Why one instance for three databases?
+  # These three services have low write volume relative to orders. A single
+  # PostgreSQL instance with separate databases provides schema isolation
+  # (no accidental cross-service JOINs) while keeping infrastructure simple.
+  # In production, each would be its own RDS instance with read replicas.
+  # ═══════════════════════════════════════════════════════════════════════════
+  postgres-main:
+    image: postgres:16-alpine
+    container_name: flashcore-postgres-main
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres_secret
+      # POSTGRES_DB creates only one database. We create the others via init script.
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres-main-data:/var/lib/postgresql/data
+      # This init script runs ONCE on first container creation (not on restart).
+      # It creates the three databases and grants privileges.
+      - ./config/postgres/init-main.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      # Exposing to host for local psql/pgAdmin access during development.
+      # In production (Kubernetes), this port would NOT be exposed outside the cluster.
+      - "5432:5432"
+    networks:
+      - flashcore-net
+    healthcheck: *postgres-healthcheck
+    restart: unless-stopped
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # POSTGRESQL — ORDER SHARDS
+  # Why three separate containers instead of three schemas in one database?
+  # Schema-level sharding still shares one PostgreSQL process, one connection
+  # pool limit, one set of OS file handles, and one CPU. If shard0 gets a
+  # hot workload, it degrades shard1 and shard2. Separate containers provide
+  # true I/O and CPU isolation. In production these would be separate RDS instances
+  # on separate hosts.
+  # ═══════════════════════════════════════════════════════════════════════════
+  postgres-shard0:
+    image: postgres:16-alpine
+    container_name: flashcore-postgres-shard0
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: shard0_secret
+      POSTGRES_DB: orders_shard0
+    volumes:
+      - postgres-shard0-data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    networks:
+      - flashcore-net
+    healthcheck: *postgres-healthcheck
+    restart: unless-stopped
+
+  postgres-shard1:
+    image: postgres:16-alpine
+    container_name: flashcore-postgres-shard1
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: shard1_secret
+      POSTGRES_DB: orders_shard1
+    volumes:
+      - postgres-shard1-data:/var/lib/postgresql/data
+    ports:
+      - "5434:5432"
+    networks:
+      - flashcore-net
+    healthcheck: *postgres-healthcheck
+    restart: unless-stopped
+
+  postgres-shard2:
+    image: postgres:16-alpine
+    container_name: flashcore-postgres-shard2
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: shard2_secret
+      POSTGRES_DB: orders_shard2
+    volumes:
+      - postgres-shard2-data:/var/lib/postgresql/data
+    ports:
+      - "5435:5432"
+    networks:
+      - flashcore-net
+    healthcheck: *postgres-healthcheck
+    restart: unless-stopped
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # REDIS 7
+  # Roles in FlashCore:
+  #   1. Cache (product-service: product details, search results)
+  #   2. Distributed locks (inventory-service: Redisson RLock)
+  #   3. Rate limiter token buckets (api-gateway: Spring Cloud Gateway Redis limiter)
+  #   4. Idempotency key storage (order-service: AOP idempotency aspect)
+  #
+  # Why one Redis instance for four roles?
+  # In development, this is fine. In production, you would use separate Redis
+  # clusters for cache vs. locks — locks must never be evicted (use maxmemory-policy
+  # noeviction for the lock cluster), while cache entries can be evicted (use
+  # allkeys-lru). Mixing policies on one instance risks evicting a lock key
+  # under memory pressure, which could break distributed lock guarantees.
+  # ═══════════════════════════════════════════════════════════════════════════
+  redis:
+    image: redis:7-alpine
+    container_name: flashcore-redis
+    # requirepass sets the Redis AUTH password.
+    # Without a password, any container on the network can execute FLUSHALL.
+    command: redis-server --requirepass redis_secret --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - flashcore-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "redis_secret", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # MONGODB 7
+  # Used exclusively by analytics-service.
+  # Why MongoDB for analytics?
+  # Analytics data is append-only event records with flexible schemas.
+  # MongoDB's aggregation pipeline ($match → $group → $sort → $project)
+  # is optimized for exactly this access pattern. The document model also
+  # means adding new event fields doesn't require ALTER TABLE migrations.
+  # ═══════════════════════════════════════════════════════════════════════════
+  mongodb:
+    image: mongo:7
+    container_name: flashcore-mongodb
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: mongo_user
+      MONGO_INITDB_ROOT_PASSWORD: mongo_secret
+      MONGO_INITDB_DATABASE: analytics_db
+    volumes:
+      - mongodb-data:/data/db
+    ports:
+      - "27017:27017"
+    networks:
+      - flashcore-net
+    healthcheck:
+      # mongosh is the MongoDB Shell, replacing the deprecated mongo shell.
+      # The ping command returns {ok: 1} if MongoDB is ready to accept connections.
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # KAFKA CLUSTER — 3 BROKERS, KRAFT MODE (NO ZOOKEEPER)
+  #
+  # KRaft combined mode: each broker is BOTH a controller (participates in
+  # Raft consensus for metadata) AND a broker (serves producer/consumer requests).
+  # Combined mode is fine for development. In production with >100 partitions,
+  # use dedicated controller nodes to prevent controller GC pauses from
+  # affecting broker response times.
+  #
+  # CLUSTER_ID: Must be identical across all brokers. Generate once with:
+  #   docker run --rm apache/kafka:3.7.0 /opt/kafka/bin/kafka-storage.sh random-uuid
+  # We use a fixed value for reproducibility.
+  #
+  # KAFKA_LISTENERS vs KAFKA_ADVERTISED_LISTENERS:
+  #   LISTENERS: what the broker binds to (inside the container)
+  #   ADVERTISED_LISTENERS: what the broker tells clients to connect to
+  #   These MUST differ in Docker: clients outside the container cannot reach
+  #   "0.0.0.0" — they need the actual hostname or mapped port.
+  # ═══════════════════════════════════════════════════════════════════════════
+  kafka-broker0:
+    image: apache/kafka:3.7.0
+    container_name: flashcore-kafka-broker0
+    environment:
+      # Node identity: each broker must have a unique ID within the cluster
+      KAFKA_NODE_ID: 0
+      # combined = acts as both controller and broker
+      KAFKA_PROCESS_ROLES: broker,controller
+      # All three brokers participate in Raft elections.
+      # Format: <nodeId>@<host>:<controllerPort>
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 0@kafka-broker0:9093,1@kafka-broker1:9093,2@kafka-broker2:9093
+      # Internal listener for Raft controller-to-controller communication
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # PLAINTEXT: inter-broker and client traffic (plaintext, no TLS — dev only)
+      # CONTROLLER: controller-to-controller Raft traffic
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      # PLAINTEXT_HOST allows host machine access via mapped port 29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-broker0:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      # The fixed cluster ID — all brokers must share this exact value
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDVi
+      # Replication factor for internal topics (__consumer_offsets, __transaction_state).
+      # Set to 3 so internal topics survive a single broker failure.
+      # Setting this to 1 (the default) means losing one broker loses all consumer offsets.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      # Allow up to 100MB messages — needed for large batch analytics events
+      KAFKA_MESSAGE_MAX_BYTES: 104857600
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-broker0-data:/var/lib/kafka/data
+    ports:
+      # 29092: host machine access (for local Kafka CLI tools)
+      # 9092: internal Docker network access (service-to-service)
+      # 9093: controller port (internal only, not exposed to host)
+      - "29092:9092"
+    networks:
+      - flashcore-net
+    healthcheck:
+      # kafka-topics.sh --list verifies the broker is fully initialized and
+      # accepting connections. A healthcheck that only tests TCP connectivity
+      # (nc -z host port) would pass before Kafka is ready to serve requests.
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --list --bootstrap-server kafka-broker0:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  kafka-broker1:
+    image: apache/kafka:3.7.0
+    container_name: flashcore-kafka-broker1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 0@kafka-broker0:9093,1@kafka-broker1:9093,2@kafka-broker2:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-broker1:9092,PLAINTEXT_HOST://localhost:29093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDVi
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_MESSAGE_MAX_BYTES: 104857600
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-broker1-data:/var/lib/kafka/data
+    ports:
+      - "29093:9092"
+    networks:
+      - flashcore-net
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --list --bootstrap-server kafka-broker1:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  kafka-broker2:
+    image: apache/kafka:3.7.0
+    container_name: flashcore-kafka-broker2
+    environment:
+      KAFKA_NODE_ID: 2
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 0@kafka-broker0:9093,1@kafka-broker1:9093,2@kafka-broker2:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-broker2:9092,PLAINTEXT_HOST://localhost:29094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDVi
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_MESSAGE_MAX_BYTES: 104857600
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-broker2-data:/var/lib/kafka/data
+    ports:
+      - "29094:9092"
+    networks:
+      - flashcore-net
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --list --bootstrap-server kafka-broker2:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # KAFKA UI
+  # A web-based Kafka administration tool. Lets you inspect topics, consumer
+  # group offsets, and individual messages without CLI tools.
+  # Essential for debugging: when an order event disappears, you can see
+  # whether it was published, which partition it landed on, and what its payload is.
+  # ═══════════════════════════════════════════════════════════════════════════
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: flashcore-kafka-ui
+    depends_on:
+      kafka-broker0:
+        condition: service_healthy
+      kafka-broker1:
+        condition: service_healthy
+      kafka-broker2:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: flashcore-local
+      # Provide all three brokers so Kafka UI can connect even if one is temporarily down
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-broker0:9092,kafka-broker1:9092,kafka-broker2:9092
+    ports:
+      - "8090:8080"
+    networks:
+      - flashcore-net
+    restart: unless-stopped
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # HASHICORP VAULT — DEV MODE
+  #
+  # Dev mode starts Vault in an unsealed, in-memory state with a fixed root token.
+  # This is ONLY appropriate for local development.
+  #
+  # In dev mode:
+  #   - Vault auto-unseals on startup (production requires explicit unseal keys)
+  #   - All data is in-memory (lost on restart — our init script reseeds it)
+  #   - Root token is fixed (VAULT_DEV_ROOT_TOKEN_ID)
+  #   - TLS is disabled (VAULT_DEV_LISTEN_ADDRESS binds to HTTP)
+  #
+  # The vault-init service (below) runs after Vault is healthy and seeds all secrets.
+  # ═══════════════════════════════════════════════════════════════════════════
+  vault:
+    image: hashicorp/vault:1.17
+    container_name: flashcore-vault
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: flashcore-root-token
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      # VAULT_ADDR is read by the vault CLI inside the container
+      VAULT_ADDR: http://127.0.0.1:8200
+    cap_add:
+      # IPC_LOCK prevents Vault from being swapped to disk, which would expose
+      # secrets in the swap file. Required for production; kept here for parity.
+      - IPC_LOCK
+    volumes:
+      - vault-data:/vault/data
+    ports:
+      - "8200:8200"
+    networks:
+      - flashcore-net
+    healthcheck:
+      test: ["CMD-SHELL", "vault status | grep -q 'Sealed.*false'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # VAULT INIT — One-shot container that seeds all secrets
+  # Runs once after Vault is healthy, then exits (restart: no).
+  # All application services wait for vault-init to complete before starting
+  # (enforced via depends_on in service-specific compose files).
+  # ═══════════════════════════════════════════════════════════════════════════
+  vault-init:
+    image: hashicorp/vault:1.17
+    container_name: flashcore-vault-init
+    depends_on:
+      vault:
+        condition: service_healthy
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: flashcore-root-token
+    volumes:
+      - ./config/vault/init-vault.sh:/init-vault.sh:ro
+    command: ["sh", "/init-vault.sh"]
+    networks:
+      - flashcore-net
+    # One-shot: run once and exit. If Vault restarts (dev mode wipes data),
+    # run: docker compose restart vault-init
+    restart: "no"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # CONSUL — Service Discovery and Health Checking
+  #
+  # Spring Cloud Consul allows services to register themselves on startup
+  # and discover other services by name (not hardcoded hostname:port).
+  # In production, Consul runs as a cluster. In dev mode, one agent suffices.
+  #
+  # Why Consul over Eureka (Spring's traditional choice)?
+  # Consul provides a richer health check model (HTTP, TCP, gRPC, script),
+  # a distributed KV store (used for shared runtime configuration), and
+  # better ecosystem integration with Vault (Consul-Vault integration for
+  # dynamic secrets via Consul intentions).
+  # ═══════════════════════════════════════════════════════════════════════════
+  consul:
+    image: consul:1.15
+    container_name: flashcore-consul
+    command: agent -dev -client=0.0.0.0 -log-level=warn
+    ports:
+      - "8500:8500"   # Consul HTTP API and UI
+      - "8600:8600/udp"  # DNS interface (services can resolve via DNS)
+    networks:
+      - flashcore-net
+    healthcheck:
+      test: ["CMD", "consul", "members"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # MAILHOG — Local SMTP Server
+  # Captures all outgoing emails (does not deliver to real addresses).
+  # notification-service sends emails to Mailhog. View them at http://localhost:8025.
+  # This prevents accidental email delivery during development and lets you
+  # assert email contents in integration tests.
+  # ═══════════════════════════════════════════════════════════════════════════
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: flashcore-mailhog
+    ports:
+      - "1025:1025"   # SMTP port (services send email here)
+      - "8025:8025"   # Web UI (view captured emails)
+    networks:
+      - flashcore-net
+    restart: unless-stopped
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # OBSERVABILITY STACK: Loki → Tempo → Mimir → Grafana
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  loki:
+    image: grafana/loki:3.1.0
+    container_name: flashcore-loki
+    command: -config.file=/etc/loki/loki-config.yml
+    volumes:
+      - ./config/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki-data:/loki
+    ports:
+      - "3100:3100"
+    networks:
+      - flashcore-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3100/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  tempo:
+    image: grafana/tempo:2.5.0
+    container_name: flashcore-tempo
+    command: -config.file=/etc/tempo/tempo-config.yml
+    volumes:
+      - ./config/tempo-config.yml:/etc/tempo/tempo-config.yml:ro
+      - tempo-data:/var/tempo
+    ports:
+      - "3200:3200"   # Tempo HTTP API (Grafana queries here)
+      - "4317:4317"   # OTLP gRPC receiver (OTel Collector sends traces here)
+    networks:
+      - flashcore-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3200/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  mimir:
+    image: grafana/mimir:2.13.0
+    container_name: flashcore-mimir
+    command: -config.file=/etc/mimir/mimir-config.yml
+    volumes:
+      - ./config/mimir-config.yml:/etc/mimir/mimir-config.yml:ro
+      - mimir-data:/data
+    ports:
+      - "9009:9009"   # Mimir HTTP API (remote write endpoint + Grafana queries)
+    networks:
+      - flashcore-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:9009/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: flashcore-grafana
+    depends_on:
+      loki:
+        condition: service_healthy
+      tempo:
+        condition: service_healthy
+      mimir:
+        condition: service_healthy
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      # Disable login screen for local development convenience.
+      # NEVER do this in production.
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      # Provisioning: datasources are configured automatically on startup.
+      # Without this, every developer must manually add Loki/Tempo/Mimir connections.
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "3000:3000"
+    networks:
+      - flashcore-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # OPENTELEMETRY COLLECTOR
+  #
+  # The central hub for all telemetry signals (traces, metrics, logs).
+  # Every service sends to this one address. The collector routes, batches,
+  # and enriches signals before forwarding to the appropriate backend.
+  #
+  # Why not send directly to Loki/Tempo/Mimir from each service?
+  # 1. Services don't need to know backend addresses — only the collector's
+  # 2. Batching here reduces network calls from services
+  # 3. The collector can enrich signals (add host, env) centrally
+  # 4. Backend changes require only collector reconfiguration, not redeployment
+  # ═══════════════════════════════════════════════════════════════════════════
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.108.0
+    container_name: flashcore-otel-collector
+    depends_on:
+      loki:
+        condition: service_healthy
+      tempo:
+        condition: service_healthy
+      mimir:
+        condition: service_healthy
+    command: --config=/etc/otel-collector/otel-collector-config.yml
+    volumes:
+      - ./config/otel-collector-config.yml:/etc/otel-collector/otel-collector-config.yml:ro
+    ports:
+      - "4318:4318"   # OTLP HTTP receiver (React frontends, services without gRPC)
+      - "55679:55679" # zPages (debug endpoint: http://localhost:55679/debug/tracez)
+    networks:
+      - flashcore-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:13133/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+  # ═══════════════════════════════════════════════════════════════════════════
+  #  Kafka can auto-create topics, but auto-created topics use default settings (1 partition, 1 replica).
+  # We need specific partition counts and replication factors. Create this as a one-shot container:
+  # ═══════════════════════════════════════════════════════════════════════════
+  kafka-topic-init:
+    image: apache/kafka:3.7.0
+    container_name: flashcore-kafka-topic-init
+    depends_on:
+      kafka-broker0:
+        condition: service_healthy
+      kafka-broker1:
+        condition: service_healthy
+      kafka-broker2:
+        condition: service_healthy
+    volumes:
+      - ./config/kafka/init-topics.sh:/init-topics.sh:ro
+    command: [ "sh", "/init-topics.sh" ]
+    networks:
+      - flashcore-net
+    restart: "no"

@@ -1,0 +1,70 @@
+# config/mimir-config.yml
+#
+# Mimir is a horizontally scalable, multi-tenant Prometheus-compatible metrics
+# backend. For local dev, we run it in single-binary mode (all components
+# in one process). In production, you would run the distributor, ingester,
+# querier, and compactor as separate, independently scalable services.
+#
+# Mimir's data model is identical to Prometheus: time series identified by
+# label sets, stored as samples (timestamp + float64 value).
+# The difference: Mimir stores data in object storage (S3/GCS/MinIO) using
+# the Cortex/Thanos block format, enabling unlimited retention and horizontal
+# query scaling.
+
+# multitenancy_enabled: false means all data goes to the "anonymous" tenant.
+# Enable this in production and pass X-Scope-OrgID headers.
+multitenancy_enabled: false
+
+server:
+  http_listen_port: 9009
+  grpc_listen_port: 9095
+
+# single-binary mode: run all Mimir components in one process
+target: all
+
+common:
+  storage:
+    backend: filesystem
+    filesystem:
+      dir: /data/mimir
+
+blocks_storage:
+  backend: filesystem
+  bucket_store:
+    sync_dir: /data/tsdb-sync
+  filesystem:
+    dir: /data/tsdb
+  tsdb:
+    dir: /data/tsdb
+
+compactor:
+  data_dir: /data/compactor
+  sharding_ring:
+    kvstore:
+      store: memberlist
+
+distributor:
+  ring:
+    instance_addr: 0.0.0.0
+    kvstore:
+      store: memberlist
+
+ingester:
+  ring:
+    instance_addr: 0.0.0.0
+    kvstore:
+      store: memberlist
+    replication_factor: 1  # Single-node: no replication
+
+ruler_storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/rules
+
+limits:
+  # Maximum number of label names per series. Exceeding this causes ingestion errors.
+  max_label_names_per_series: 30
+  # native_histograms_ingestion_enabled allows ingesting Prometheus native
+  # histograms, which provide better precision for latency measurements than
+  # bucket-based histograms.
+  native_histograms_ingestion_enabled: true

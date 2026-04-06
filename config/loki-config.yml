@@ -1,0 +1,64 @@
+# config/loki-config.yml
+#
+# Loki stores logs as compressed chunks. Unlike Elasticsearch, Loki does NOT
+# index log content — it only indexes labels (key=value pairs attached to
+# log streams). Queries use label selectors to find streams, then grep-like
+# filters to find matching lines within those streams.
+#
+# This design makes Loki dramatically cheaper to operate than Elasticsearch
+# (no inverted index to maintain), but means queries on un-labeled fields
+# (like specific error messages) perform a linear scan of all matching chunks.
+# The implication: put high-cardinality values (traceId, userId) in log LINE
+# content, not in labels. Labels should be low-cardinality (service, level, env).
+
+auth_enabled: false  # Disable multi-tenancy for local dev
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+
+common:
+  instance_addr: 0.0.0.0
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1  # Single-node: no replication needed
+  ring:
+    kvstore:
+      store: inmemory  # Single-node: use in-memory ring, not Consul/etcd
+
+query_range:
+  results_cache:
+    cache:
+      embedded_cache:
+        enabled: true
+        max_size_mb: 100
+
+# schema_config defines how chunks are organized on disk.
+# The "tsdb" index type (v13) is the current recommended index for new deployments.
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+# limits_config sets per-tenant (or global in single-tenant mode) rate limits.
+# ingestion_rate_mb: max MB/s of log data ingested
+# Without this, a misbehaving service spamming logs at 100MB/s could fill disk.
+limits_config:
+  ingestion_rate_mb: 16
+  ingestion_burst_size_mb: 32
+  # reject_old_samples: reject log lines older than max_age.
+  # Without this, a service replaying old logs with old timestamps can confuse
+  # Loki's chunk organization.
+  reject_old_samples: true
+  reject_old_samples_max_age: 168h
+
+ruler:
+  alertmanager_url: http://localhost:9093

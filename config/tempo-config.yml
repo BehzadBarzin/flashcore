@@ -1,0 +1,58 @@
+# config/tempo-config.yml
+#
+# Tempo stores distributed traces. Unlike Jaeger (which uses Elasticsearch or
+# Cassandra for trace storage), Tempo stores traces as raw binary blobs indexed
+# only by trace ID. This is extremely storage-efficient: a full trace can be
+# retrieved in O(1) by trace ID, but there is no index for querying "all traces
+# with error=true" without TraceQL.
+#
+# TraceQL (Tempo's query language) supports metric-style queries over trace data:
+# { span.http.status_code = 500 } | rate()
+# This enables "red metrics" (rate, errors, duration) derived directly from traces.
+
+server:
+  http_listen_port: 3200
+
+# distributor receives incoming traces from the OTel Collector
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+        http:
+          endpoint: 0.0.0.0:4318
+
+# ingester buffers traces in memory before flushing to storage.
+# flush_check_period: how often to check if traces should be flushed
+# trace_idle_period: flush a trace this long after its last span is received
+# max_block_duration: force-flush after this duration regardless of activity
+ingester:
+  max_block_duration: 5m
+
+# compactor merges small blocks into larger ones, reducing storage fragmentation
+# and query overhead over time.
+compactor:
+  compaction:
+    block_retention: 48h  # Keep traces for 48 hours in local dev
+
+# storage backend: local filesystem for dev, object storage (S3/GCS) in production
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal    # Write-ahead log: ensures durability before flush
+    local:
+      path: /var/tempo/blocks
+
+# querier configuration
+querier:
+  max_concurrent_queries: 20
+
+# query_frontend is the entry point for TraceQL queries from Grafana
+query_frontend:
+  search:
+    duration_slo: 5s
+    throughput_bytes_slo: 1.073741824e+09
+  trace_by_id:
+    duration_slo: 5s

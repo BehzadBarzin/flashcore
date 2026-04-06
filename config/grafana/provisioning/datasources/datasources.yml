@@ -1,0 +1,64 @@
+# config/grafana/provisioning/datasources/datasources.yml
+#
+# Grafana provisioning: datasources defined here are automatically configured
+# on startup. Without this, every developer must manually add three datasources
+# via the Grafana UI — a fragile, non-reproducible process.
+#
+# The correlations section (isDefault: true on Tempo) enables Grafana's
+# "Explore" feature to jump from a log entry's traceId directly to the
+# corresponding trace in Tempo. This is the cross-signal correlation that
+# makes the LGTM stack more powerful than any single observability tool.
+
+apiVersion: 1
+
+datasources:
+  - name: Loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    isDefault: false
+    jsonData:
+      # derivedFields allows Grafana to extract traceId from log lines
+      # and create a clickable link that opens the trace in Tempo.
+      # The regex matches the traceId field in our structured JSON logs.
+      derivedFields:
+        - datasourceUid: tempo_uid
+          matcherRegex: '"traceId":"([a-f0-9]+)"'
+          name: TraceID
+          url: "$${__value.raw}"
+          urlDisplayLabel: "View Trace in Tempo"
+
+  - name: Tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    uid: tempo_uid
+    isDefault: true
+    jsonData:
+      tracesToLogsV2:
+        datasourceUid: loki_uid
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        filterByTraceID: true
+        filterBySpanID: false
+      # lokiSearch enables "Logs for this trace" button in Tempo trace view
+      lokiSearch:
+        datasourceUid: loki_uid
+      # serviceMap allows Tempo to render a dependency graph of services
+      serviceMap:
+        datasourceUid: mimir_uid
+
+  - name: Mimir
+    type: prometheus
+    access: proxy
+    url: http://mimir:9009/prometheus
+    uid: mimir_uid
+    isDefault: false
+    jsonData:
+      timeInterval: "15s"
+      # exemplarTraceIdDestinations enables clicking on a metric data point
+      # to jump to the traces that contributed to that metric value.
+      # This is the metrics → traces correlation.
+      exemplarTraceIdDestinations:
+        - datasourceUid: tempo_uid
+          name: traceID

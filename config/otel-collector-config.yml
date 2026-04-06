@@ -1,0 +1,118 @@
+# config/otel-collector-config.yml
+#
+# The OTel Collector has three stages: receivers → processors → exporters.
+# Think of it as a pipeline: data enters via receivers, is transformed by
+# processors, and exits via exporters. Each signal type (traces, metrics, logs)
+# has its own pipeline — the same data can flow through multiple pipelines.
+
+receivers:
+  otlp:
+    protocols:
+      # gRPC receiver: Java services use this (lower overhead than HTTP)
+      grpc:
+        endpoint: 0.0.0.0:4317
+      # HTTP receiver: React frontends use this (gRPC not available in browsers)
+      http:
+        endpoint: 0.0.0.0:4318
+        # Allow CORS so browser-based frontends can POST telemetry
+        cors:
+          allowed_origins:
+            - "http://localhost:5173"   # flashcore-store dev server
+            - "http://localhost:5174"   # flashcore-analytics dev server
+          allowed_headers:
+            - "*"
+
+processors:
+  # memory_limiter prevents the collector from causing OOM on the host by
+  # shedding data when memory pressure is high. Without this, a traffic spike
+  # that generates excessive telemetry could crash the collector process.
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 400
+    spike_limit_mib: 100
+
+  # batch groups multiple signals into one export call, dramatically reducing
+  # network overhead. Without batching, each span would be a separate HTTP call.
+  # timeout: maximum wait before sending an incomplete batch
+  # send_batch_size: send immediately when this many items are accumulated
+  batch:
+    timeout: 5s
+    send_batch_size: 512
+
+  # resource adds metadata to ALL signals passing through this processor.
+  # This is the correct place to tag signals with environment/deployment info
+  # rather than in each service's code.
+  resource:
+    attributes:
+      - key: environment
+        value: local-dev
+        action: upsert
+      - key: deployment.region
+        value: local
+        action: upsert
+
+exporters:
+  # Traces → Tempo via OTLP gRPC
+  # Tempo natively speaks OTLP, so no translation layer needed.
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true  # TLS disabled for local dev; enable in production
+
+  # Metrics → Mimir via Prometheus Remote Write
+  # Mimir accepts the same remote_write protocol as Thanos and Prometheus.
+  # This means existing Prometheus recording rules work unchanged.
+  prometheusremotewrite/mimir:
+    endpoint: http://mimir:9009/api/v1/push
+    tls:
+      insecure: true
+
+  # Logs → Loki
+  # The loki exporter converts OTLP log records to Loki's push format.
+  # default_labels_enabled.job=true: adds job={service.name} as a Loki label,
+  # enabling filtering by service in Grafana's Log Browser.
+  loki:
+    endpoint: http://loki:3100/loki/api/v1/push
+    default_labels_enabled:
+      exporter: false
+      job: true
+      level: true
+
+  # debug exporter writes a summary of received signals to stdout.
+  # Invaluable during development for verifying signals are reaching the collector.
+  # In production, replace with a sampling-based exporter to avoid log spam.
+  debug:
+    verbosity: basic
+
+# Extensions provide additional collector functionality (health check, pprof).
+# health_check exposes GET /health which Docker uses for healthchecks.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  pprof:
+    endpoint: 0.0.0.0:1777
+  zpages:
+    endpoint: 0.0.0.0:55679
+
+service:
+  extensions: [ health_check, pprof, zpages ]
+  pipelines:
+    # Each pipeline is independent: traces go to Tempo, metrics to Mimir, logs to Loki.
+    # A signal entering the OTLP receiver is routed to its appropriate pipeline
+    # based on signal type (trace, metric, log).
+    traces:
+      receivers: [ otlp ]
+      processors: [ memory_limiter, resource, batch ]
+      exporters: [ otlp/tempo, debug ]
+
+    metrics:
+      receivers: [ otlp ]
+      processors: [ memory_limiter, resource, batch ]
+      exporters: [ prometheusremotewrite/mimir, debug ]
+
+    logs:
+      receivers: [ otlp ]
+      processors: [ memory_limiter, resource, batch ]
+      exporters: [ loki, debug ]
+
+file_format: yaml
