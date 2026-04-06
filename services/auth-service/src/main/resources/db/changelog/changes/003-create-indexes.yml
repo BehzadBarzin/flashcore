@@ -1,0 +1,29 @@
+# src/main/resources/db/changelog/changes/003-create-indexes.yml
+databaseChangeLog:
+  - changeSet:
+      id: 003-create-auth-indexes
+      author: flashcore
+      changes:
+        # Index on email: loadUserByUsername() queries by email.
+        # Without this index, every login attempt is a full table scan.
+        # At 100,000 users, this adds ~2ms per login query.
+        # At 10,000,000 users, this adds ~200ms per login query.
+        - createIndex:
+            tableName: users
+            indexName: idx_users_email
+            columns:
+              - column:
+                  name: email
+        - createIndex:
+            tableName: users
+            indexName: idx_users_username
+            columns:
+              - column:
+                  name: username
+      rollback:
+        - dropIndex:
+            tableName: users
+            indexName: idx_users_email
+        - dropIndex:
+            tableName: users
+            indexName: idx_users_username

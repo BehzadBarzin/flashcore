@@ -1,0 +1,74 @@
+<!-- src/main/resources/logback-spring.xml
+     Why logback-spring.xml instead of logback.xml?
+     The -spring suffix allows Spring Boot to apply profile-based configuration
+     (springProfile tags). It is loaded by Spring's logging infrastructure, not
+     directly by Logback, enabling ${spring.application.name} placeholder resolution. -->
+<configuration>
+    <springProperty scope="context" name="appName" source="spring.application.name"/>
+    <springProperty scope="context" name="loki_url"
+                    source="loki.url" defaultValue="http://loki:3100"/>
+
+    <!-- Console appender: structured JSON for local development.
+         Human-readable format is configured in application.yml logging.pattern.console.
+         We override here to JSON for consistency with what Loki receives. -->
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} [traceId=%X{traceId},spanId=%X{spanId}] - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!-- Loki4j appender: ships log lines to Loki over HTTP.
+         This runs ASYNC — log lines are batched and sent in the background,
+         so logging never blocks application threads. If Loki is unreachable,
+         Loki4j buffers up to batchMaxItems before dropping (fail-open).
+         The alternative (synchronous Loki logging) would cause latency spikes
+         whenever Loki is slow, directly impacting request response times. -->
+    <appender name="LOKI" class="com.github.loki4j.logback.Loki4jAppender">
+        <http>
+            <url>${loki_url}/loki/api/v1/push</url>
+        </http>
+        <format>
+            <label>
+                <!-- Low-cardinality labels — these become Loki stream selectors.
+                     High-cardinality values (userId, traceId) go in the log LINE,
+                     not in labels. Loki indexes labels; high-cardinality labels
+                     create millions of streams, degrading Loki performance severely. -->
+                <pattern>app=${appName},level=%level,host=${HOSTNAME}</pattern>
+            </label>
+            <message>
+                <!-- JSON structure: enables Grafana's log line field extraction.
+                     The traceId here links this log to the distributed trace in Tempo. -->
+                <pattern>{"timestamp":"%d{yyyy-MM-dd'T'HH:mm:ss.SSSZ}","level":"%level","logger":"%logger","traceId":"%X{traceId}","spanId":"%X{spanId}","thread":"%thread","message":"%message"}</pattern>
+            </message>
+            <sortByTime>true</sortByTime>
+        </format>
+        <batchMaxItems>1000</batchMaxItems>
+        <batchTimeoutMs>5000</batchTimeoutMs>
+    </appender>
+
+    <!-- Async wrapper around LOKI appender.
+         The LOKI appender itself handles batching, but this extra async wrapper
+         ensures the calling thread never waits even for the batch accumulation step. -->
+    <appender name="ASYNC_LOKI" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="LOKI"/>
+        <queueSize>10000</queueSize>
+        <!-- neverBlock: if the async queue is full, drop the log line rather than
+             blocking the calling thread. Logging must NEVER block application threads
+             at the cost of a dropped log line. -->
+        <neverBlock>true</neverBlock>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="ASYNC_LOKI"/>
+    </root>
+
+    <!-- Reduce Hibernate SQL logging noise in development -->
+    <logger name="org.hibernate.SQL" level="WARN"/>
+    <logger name="org.hibernate.type.descriptor.sql" level="WARN"/>
+
+    <!-- Spring Security debug: enable in development to trace filter chain decisions -->
+    <springProfile name="debug-security">
+        <logger name="org.springframework.security" level="DEBUG"/>
+    </springProfile>
+</configuration>

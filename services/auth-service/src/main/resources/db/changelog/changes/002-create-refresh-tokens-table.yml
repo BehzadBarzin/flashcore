@@ -1,0 +1,17 @@
+# src/main/resources/db/changelog/changes/002-create-refresh-tokens-columns.yml
+# This changeset is empty — the refresh token columns were included in 001.
+# It exists as a placeholder for the "add refresh token columns" migration
+# in case the schema was initially created without them (e.g., from a branch).
+# In a team environment, you never modify a published changeset (001) because
+# Liquibase checksums it and will fail if it detects a change.
+# Instead, add a new changeset.
+databaseChangeLog:
+  - changeSet:
+      id: 002-verify-refresh-token-columns
+      author: flashcore
+      changes:
+        - sql:
+            sql: "SELECT 1"  # No-op — columns exist from changeset 001
+      rollback:
+        - sql:
+            sql: "SELECT 1"

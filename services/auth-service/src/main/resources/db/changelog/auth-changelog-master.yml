@@ -1,0 +1,8 @@
+# src/main/resources/db/changelog/auth-changelog-master.yml
+databaseChangeLog:
+  - include:
+      file: db/changelog/changes/001-create-users-table.yml
+  - include:
+      file: db/changelog/changes/002-create-refresh-tokens-columns.yml
+  - include:
+      file: db/changelog/changes/003-create-indexes.yml
