@@ -1,0 +1,102 @@
+spring:
+  application:
+    name: inventory-service
+
+  cloud:
+    vault:
+      host: vault
+      port: 8200
+      scheme: http
+      authentication: TOKEN
+      token: ${VAULT_TOKEN:root}
+      kv:
+        enabled: true
+        backend: secret
+        default-context: inventory-service
+    consul:
+      host: consul
+      port: 8500
+      discovery:
+        instance-id: ${spring.application.name}:${random.uuid}
+        health-check-path: /actuator/health
+        health-check-interval: 10s
+
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:5432/inventory_db
+    username: ${vault:secret/inventory-service/db#username}
+    password: ${vault:secret/inventory-service/db#password}
+    hikari:
+      # Inventory is a high-contention service: threads queue for DB locks.
+      # A larger pool would NOT help here — more connections competing for
+      # the same pessimistic lock just means more threads waiting in the DB.
+      # Keep the pool small and let the Redis lock do the traffic shaping.
+      maximum-pool-size: 10
+      minimum-idle: 5
+      connection-timeout: 3000
+      # Lock wait timeout: if a thread waits longer than 5s for a DB lock,
+      # something is seriously wrong (a transaction is stuck). 5s is enough
+      # to detect and fail without blocking other threads for too long.
+      # This requires setting lock_timeout at the JDBC connection level —
+      # see the Hikari connectionInitSql property in production config.
+      leak-detection-threshold: 30000
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        jdbc:
+          batch_size: 25
+
+  liquibase:
+    change-log: classpath:db/changelog/db.changelog-master.yaml
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: 6379
+      password: ${vault:secret/inventory-service/redis#password}
+
+app:
+  jwt:
+    secret: ${vault:secret/shared/jwt#secret}
+  inventory:
+    # How long the Redis lock is held per reservation attempt.
+    # Must be longer than the worst-case DB transaction time.
+    # 5 seconds covers slow DB queries and network latency to PG.
+    lock-lease-seconds: 5
+    # How long a thread waits to acquire the Redis lock before giving up.
+    # 2 seconds: short enough to fail fast under extreme load,
+    # long enough to handle a momentary lock contention burst.
+    lock-wait-seconds: 2
+
+server:
+  port: 8083
+
+spring.threads.virtual.enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  metrics:
+    export:
+      otlp:
+        url: http://otel-collector:4318/v1/metrics
+        step: 10s
+  tracing:
+    sampling:
+      probability: 1.0
+    exporter:
+      otlp:
+        endpoint: http://otel-collector:4318
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} [%thread] [traceId=%X{traceId}] %-5level %logger{36} - %msg%n"
+  level:
+    com.flashcore: DEBUG
+    org.springframework.security: INFO
+    org.springframework.messaging: INFO

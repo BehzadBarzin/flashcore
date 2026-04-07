@@ -1,0 +1,111 @@
+databaseChangeLog:
+  - changeSet:
+      id: V1__create_inventory_sequence
+      author: flashcore
+      changes:
+        - createSequence:
+            sequenceName: inventory_id_seq
+            startValue: 1
+            incrementBy: 50
+
+  - changeSet:
+      id: V1__create_inventory_table
+      author: flashcore
+      preConditions:
+        - onFail: MARK_RAN
+          not:
+            tableExists:
+              tableName: inventory
+      changes:
+        - createTable:
+            tableName: inventory
+            columns:
+              - column:
+                  name: id
+                  type: BIGINT
+                  constraints:
+                    primaryKey: true
+                    nullable: false
+              - column:
+                  name: product_id
+                  type: BIGINT
+                  constraints:
+                    nullable: false
+                    unique: true
+              # available_stock: units that can still be sold.
+              # reserved_stock: units locked by in-progress checkouts
+              #   (not yet confirmed orders). Separate columns prevent
+              #   oversell during the window between "add to cart" and
+              #   "payment confirmed."
+              - column:
+                  name: available_stock
+                  type: INTEGER
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+              - column:
+                  name: reserved_stock
+                  type: INTEGER
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+              - column:
+                  name: total_stock
+                  type: INTEGER
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+              - column:
+                  name: version
+                  type: BIGINT
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+              - column:
+                  name: updated_at
+                  type: TIMESTAMP WITH TIME ZONE
+                  constraints:
+                    nullable: false
+      rollback:
+        - dropTable:
+            tableName: inventory
+
+  - changeSet:
+      id: V1__inventory_check_constraints
+      author: flashcore
+      changes:
+        - sql:
+            # Database-level constraint: stock values can never go negative.
+            # Application bugs or concurrent edge cases that somehow bypass
+            # the lock layers are caught here. The DB is the last line of defense.
+            # Without this constraint, a bug could silently write stock=-5
+            # and the system would continue accepting orders indefinitely.
+            sql: >
+              ALTER TABLE inventory
+              ADD CONSTRAINT chk_inventory_stock_non_negative
+              CHECK (available_stock >= 0 AND reserved_stock >= 0 AND total_stock >= 0);
+
+              ALTER TABLE inventory
+              ADD CONSTRAINT chk_inventory_totals
+              CHECK (available_stock + reserved_stock <= total_stock);
+      rollback:
+        - sql:
+            sql: >
+              ALTER TABLE inventory DROP CONSTRAINT IF EXISTS chk_inventory_stock_non_negative;
+              ALTER TABLE inventory DROP CONSTRAINT IF EXISTS chk_inventory_totals;
+
+  - changeSet:
+      id: V1__create_inventory_product_index
+      author: flashcore
+      changes:
+        - createIndex:
+            indexName: idx_inventory_product_id
+            tableName: inventory
+            columns:
+              - column:
+                  name: product_id
+            unique: true
+      rollback:
+        - dropIndex:
+            indexName: idx_inventory_product_id
+            tableName: inventory
