@@ -1,0 +1,183 @@
+# .github/workflows/test.yml
+name: FlashCore Test Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ─── Backend Tests ────────────────────────────────────────────────
+  backend-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { java-version: '21', distribution: 'temurin' }
+
+      - name: Cache Maven dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+
+      - name: Run unit tests (no Docker required)
+        run: mvn test -pl order-service,inventory-service,analytics-service
+          -Dgroups="unit"
+          -Dmaven.test.fork=true
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: '**/target/surefire-reports/'
+
+  backend-integration-tests:
+    runs-on: ubuntu-latest
+    # Integration tests need Docker for Testcontainers
+    services:
+      docker:
+        image: docker:dind
+        options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { java-version: '21', distribution: 'temurin' }
+
+      - name: Run integration and slice tests
+        run: mvn verify -pl order-service,inventory-service,analytics-service
+          -Dgroups="integration,slice"
+          -DexcludedGroups="unit"
+        env:
+          # TESTCONTAINERS_RYUK_DISABLED: Ryuk is the Testcontainers cleanup
+          # daemon. In GitHub Actions, the runner's Docker is ephemeral —
+          # Ryuk's port binding sometimes fails in the restricted environment.
+          # Disable it; containers are cleaned up when the runner terminates.
+          TESTCONTAINERS_RYUK_DISABLED: "true"
+
+  architecture-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { java-version: '21', distribution: 'temurin' }
+      - name: Run ArchUnit tests
+        run: mvn test -pl shared-test -Dgroups="architecture"
+
+  # ─── Frontend Tests ───────────────────────────────────────────────
+  frontend-unit-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        app: [flashcore-store, flashcore-analytics]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+
+      - name: Install dependencies
+        run: npm ci
+        working-directory: ${{ matrix.app }}
+
+      - name: Type check
+        run: npm run tsc --noEmit
+        working-directory: ${{ matrix.app }}
+
+      - name: Run Vitest
+        run: npm test -- --reporter=verbose --coverage
+        working-directory: ${{ matrix.app }}
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.app }}-coverage
+          path: ${{ matrix.app }}/coverage/
+
+  frontend-e2e-tests:
+    runs-on: ubuntu-latest
+    needs: [backend-integration-tests]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+
+      - name: Start full stack
+        run: docker compose -f docker-compose.test.yml up -d
+        timeout-minutes: 3
+
+      - name: Wait for services to be healthy
+        run: |
+          # Poll the API Gateway health endpoint until it responds.
+          # Without this, Playwright starts before Spring is ready and
+          # every test fails with "connection refused."
+          for i in $(seq 1 30); do
+            curl -sf <http://localhost:8080/actuator/health> && break
+            echo "Waiting for gateway... attempt $i"
+            sleep 5
+          done
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+        working-directory: flashcore-store
+
+      - name: Run E2E tests (store)
+        run: npx playwright test
+        working-directory: flashcore-store
+
+      - name: Run E2E tests (analytics)
+        run: npx playwright test
+        working-directory: flashcore-analytics
+
+      - name: Upload Playwright reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-reports
+          path: |
+            flashcore-store/playwright-report/
+            flashcore-analytics/playwright-report/
+
+      - name: Stop stack
+        if: always()
+        run: docker compose -f docker-compose.test.yml down -v
+
+  # ─── Load Tests (only on main branch) ───────────────────────────
+  load-tests:
+    runs-on: ubuntu-latest
+    needs: [backend-integration-tests, frontend-e2e-tests]
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start full stack for load testing
+        run: docker compose -f docker-compose.prod-like.yml up -d
+        timeout-minutes: 5
+
+      - name: Install K6
+        run: |
+          sudo gpg -k
+          sudo gpg --no-default-keyring \\
+            --keyring /usr/share/keyrings/k6-archive-keyring.gpg \\
+            --keyserver hkp://keyserver.ubuntu.com:80 \\
+            --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] \\
+            <https://dl.k6.io/deb> stable main" \\
+            | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update && sudo apt-get install k6
+
+      - name: Run flash sale load test (reduced VUs for CI)
+        run: k6 run
+          --vus 1000
+          --duration 2m
+          --env BASE_URL=http://localhost:8080
+          --env PRODUCT_ID=flash-product-ci-001
+          load-tests/flash-sale.js
+        # Note: CI runs 1,000 VUs, not 50,000.
+        # Full 50,000 VU tests run on dedicated load testing infrastructure
+        # before each planned flash sale event — not on every commit.
+
+      - name: Stop stack
+        if: always()
+        run: docker compose -f docker-compose.prod-like.yml down -v
