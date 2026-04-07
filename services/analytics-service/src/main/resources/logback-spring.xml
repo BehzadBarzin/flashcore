@@ -1,0 +1,55 @@
+<!-- src/main/resources/logback-spring.xml -->
+<configuration>
+    <!-- Include Spring Boot's default console appender configuration.
+         This gives us the standard colored console output without reimplementing it. -->
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+    <include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
+
+    <!-- Loki4j ships structured JSON log lines to Loki via HTTP.
+         Each log line includes: level, message, logger, thread, traceId, spanId.
+         The traceId comes from the MDC (Mapped Diagnostic Context) populated by
+         Micrometer's OTel bridge — every log line from a traced request automatically
+         carries the active trace ID, enabling Loki → Tempo correlation in Grafana. -->
+    <appender name="LOKI" class="com.github.loki4j.logback.Loki4jAppender">
+        <!-- batchMaxItems: accumulate up to 100 log lines before sending to Loki.
+             Loki performs best with batched pushes rather than one HTTP request per line. -->
+        <batchMaxItems>100</batchMaxItems>
+        <!-- batchTimeoutMs: flush the batch at least every 1 second even if not full.
+             Prevents log delays during low-traffic periods. -->
+        <batchTimeoutMs>1000</batchTimeoutMs>
+
+        <http class="com.github.loki4j.logback.DefaultResilientHttpSender">
+            <url>http://localhost:3100/loki/api/v1/push</url>
+        </http>
+
+        <format class="com.github.loki4j.logback.JsonLayout">
+            <!-- Labels index this log stream in Loki.
+                 Use low-cardinality labels (service, env, level).
+                 NEVER use high-cardinality values (userId, orderId) as labels —
+                 they create millions of unique streams and crash Loki's index. -->
+            <label>
+                <pattern>service=analytics-service,env=production,level=%level</pattern>
+            </label>
+            <!-- The message field contains the full structured JSON log body.
+                 traceId and spanId come from MDC via %X{traceId} and %X{spanId}. -->
+            <message>
+                <pattern>
+                    {"timestamp":"%d{yyyy-MM-dd'T'HH:mm:ss.SSSZ}","level":"%level",
+                    "logger":"%logger{36}","thread":"%thread",
+                    "traceId":"%X{traceId:-none}","spanId":"%X{spanId:-none}",
+                    "message":"%message","exception":"%exception{short}"}
+                </pattern>
+            </message>
+        </format>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="LOKI"/>
+    </root>
+
+    <logger name="com.flashcore.analytics" level="DEBUG" additivity="false">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="LOKI"/>
+    </logger>
+</configuration>

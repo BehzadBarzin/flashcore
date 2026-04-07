@@ -1,0 +1,79 @@
+# src/main/resources/application.yml
+
+spring:
+  application:
+    name: analytics-service
+
+  # ── MONGODB ──────────────────────────────────────────────────────────
+  data:
+    mongodb:
+      # In production, this URI comes from Vault (injected via SPRING_DATA_MONGODB_URI env var).
+      # mongo+srv:// URIs are for Atlas; for local Docker, use the plain URI.
+      uri: mongodb://localhost:27017/flashcore_analytics
+      # auto-index-creation: true ensures @CompoundIndex annotations on SaleEventDocument
+      # create indexes on startup. In production, set to false and manage indexes
+      # separately — auto-creation on startup with millions of documents causes
+      # the service to hang at boot until index build completes.
+      auto-index-creation: true
+
+  # ── KAFKA ────────────────────────────────────────────────────────────
+  kafka:
+    bootstrap-servers: localhost:9092,localhost:9093,localhost:9094
+
+  # ── VIRTUAL THREADS ──────────────────────────────────────────────────
+  # Enables Project Loom virtual threads for all Spring-managed thread pools.
+  # This includes the gRPC Netty executor (via grpc-spring-boot configuration),
+  # the Kafka consumer threads, and the @Async broadcast executor.
+  # Virtual threads make the server-streaming gRPC loops in AnalyticsGrpcService
+  # cheap to park (each sleeping loop uses ~1KB heap, not 1MB OS stack).
+  threads:
+    virtual:
+      enabled: true
+
+# ── gRPC SERVER ────────────────────────────────────────────────────────
+grpc:
+  server:
+    port: 9090
+    # security.enabled=false: the analytics gRPC service is internal-only.
+    # In production, mutual TLS between services is enforced at the service mesh
+    # (Istio/Linkerd) level, not in application code. Application-level TLS here
+    # would duplicate the mesh's encryption and add latency.
+    security:
+      enabled: false
+
+# ── ACTUATOR + PROMETHEUS ─────────────────────────────────────────────
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info, prometheus, metrics
+  endpoint:
+    health:
+      show-details: when-authorized
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+    distribution:
+      # Publish p50, p95, p99 percentiles for all Timer metrics.
+      # Without this, Prometheus only exports count and sum, not percentiles.
+      # Percentiles are computed locally (in-process) — this is approximate
+      # (HDR histogram). For exact percentiles, use Prometheus recording rules.
+      percentiles-histogram:
+        "[analytics.query.latency]": true
+      percentiles:
+        "[analytics.query.latency]": 0.5, 0.95, 0.99
+  # ── OPENTELEMETRY TRACING ─────────────────────────────────────────────
+  tracing:
+    sampling:
+      probability: 1.0   # 100% sampling. Reduce to 0.1 in production.
+  otlp:
+    tracing:
+      endpoint: http://localhost:4317   # OTel Collector gRPC endpoint
+
+# ── LOGGING ───────────────────────────────────────────────────────────
+logging:
+  level:
+    com.flashcore.analytics: DEBUG
+    org.springframework.kafka: INFO
+    io.grpc: INFO

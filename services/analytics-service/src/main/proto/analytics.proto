@@ -1,0 +1,101 @@
+// src/main/proto/analytics.proto
+//
+// Protocol: proto3
+// All fields have default values (0 for numbers, "" for strings).
+// There is no "null" in proto3 — absence of a field means the default value.
+// If distinguishing "not provided" from "zero" matters, use google.protobuf.Int64Value wrapper.
+
+syntax = "proto3";
+
+package flashcore.analytics;
+
+// Controls the Java package for generated classes.
+// Without java_multiple_files = true, all message classes would be nested
+// inside the outer class named by java_outer_classname.
+// With java_multiple_files = true, each message gets its own .java file,
+// which is cleaner for IDE navigation and compilation.
+option java_package = "com.flashcore.analytics.grpc.proto";
+option java_outer_classname = "AnalyticsProto";
+option java_multiple_files = true;
+
+// ─────────────────────────────────────────────
+// REQUEST MESSAGES
+// ─────────────────────────────────────────────
+
+message SaleStatsRequest {
+  // The product to stream stats for.
+  // Empty string means "all products" — handled by the service implementation.
+  string product_id = 1;
+
+  // How far back to include events (seconds). 0 means "use server default" (300s).
+  // The server applies this window on every snapshot push.
+  int64 window_seconds = 2;
+}
+
+message GlobalStatsRequest {
+  // Time window for global stats aggregation.
+  int64 window_seconds = 1;
+}
+
+// ─────────────────────────────────────────────
+// RESPONSE MESSAGES
+// ─────────────────────────────────────────────
+
+message SaleStatSnapshot {
+  string product_id    = 1;
+  string product_name  = 2;
+  int64  units_sold    = 3;
+  // double is 64-bit IEEE 754. For financial precision you'd use
+  // a string or an int64 representing cents. We use double here for
+  // simplicity in an analytics context where sub-cent precision is irrelevant.
+  double revenue       = 4;
+  int64  order_count   = 5;
+  // Unix epoch milliseconds. Clients use this to label the X-axis of charts.
+  int64  snapshot_at_ms = 6;
+}
+
+message GlobalStatSnapshot {
+  int64              total_orders  = 1;
+  double             total_revenue = 2;
+  int64              snapshot_at_ms = 3;
+  // repeated: an ordered list of TopProduct messages.
+  // The ordering here (by revenue desc) is enforced by the server's aggregation.
+  repeated TopProduct top_products = 4;
+}
+
+message TopProduct {
+  string product_id   = 1;
+  string product_name = 2;
+  int64  units_sold   = 3;
+  double revenue      = 4;
+}
+
+// ─────────────────────────────────────────────
+// SERVICE DEFINITION
+// ─────────────────────────────────────────────
+//
+// The protoc compiler generates AnalyticsServiceGrpc.java which contains:
+//   - AnalyticsServiceImplBase: abstract class you extend to implement the server
+//   - AnalyticsServiceBlockingStub: synchronous client (blocks the calling thread)
+//   - AnalyticsServiceFutureStub: async client (returns ListenableFuture)
+//   - AnalyticsServiceStub: fully async client using StreamObserver callbacks
+
+service AnalyticsService {
+  // Server-streaming: client sends one SaleStatsRequest, server sends
+  // a continuous stream of SaleStatSnapshot messages (one per ~5 seconds)
+  // until the client cancels or the server calls onCompleted().
+  //
+  // Use case: the flash sale dashboard subscribes once per product and receives
+  // a new snapshot every 5 seconds showing live revenue and units sold.
+  // This eliminates 500ms polling round-trips from the analytics frontend service.
+  rpc StreamProductStats(SaleStatsRequest) returns (stream SaleStatSnapshot);
+
+  // Server-streaming for global platform-wide stats.
+  // Used by internal operations tools that aggregate across all products.
+  rpc StreamGlobalStats(GlobalStatsRequest) returns (stream GlobalStatSnapshot);
+
+  // Unary RPC: single request → single response.
+  // Used for one-shot historical queries where a stream is unnecessary.
+  // A client that wants "total sales in the last hour" calls this once.
+  rpc GetProductSnapshot(SaleStatsRequest) returns (SaleStatSnapshot);
+}

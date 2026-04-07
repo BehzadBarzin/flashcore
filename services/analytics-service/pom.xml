@@ -1,0 +1,354 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.flashcore</groupId>
+        <artifactId>flashcore-parent</artifactId>
+        <version>0.0.1-SNAPSHOT</version> <!-- MATCH PARENT VERSION -->
+        <relativePath>../../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>analytics-service</artifactId>
+    <name>FlashCore Analytics Service</name>
+
+    <!-- Import gRPC BOM so all grpc-* artifacts share one version -->
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>io.grpc</groupId>
+                <artifactId>grpc-bom</artifactId>
+                <version>${grpc.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.testcontainers</groupId>
+                <artifactId>testcontainers-bom</artifactId>
+                <version>${testcontainers.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <!-- ===== SPRING BOOT STARTERS ===== -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+            <!-- Provides DispatcherServlet and REST controller support.
+                 REST endpoints for historical aggregates live here. -->
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-mongodb</artifactId>
+            <!-- MongoTemplate + MongoRepository. The aggregation pipeline
+                 uses MongoTemplate directly because Spring Data Repository
+                 cannot express arbitrary pipeline stages. -->
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-websocket</artifactId>
+            <!-- STOMP over WebSocket. SimpMessagingTemplate broadcasts
+                 to /topic/analytics/sales on each incoming Kafka event. -->
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+            <!-- Exposes /actuator/health for Kubernetes readiness probes
+                 and /actuator/prometheus for Micrometer scraping. -->
+        </dependency>
+
+        <!-- ===== KAFKA ===== -->
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka</artifactId>
+            <!-- Consumes order.created events published by order-service.
+                 Analytics does not need Kafka transactions — it is a
+                 pure consumer with at-least-once semantics. -->
+        </dependency>
+
+        <!-- ===== gRPC ===== -->
+        <dependency>
+            <groupId>net.devh</groupId>
+            <artifactId>grpc-server-spring-boot-starter</artifactId>
+            <version>${grpc-spring-boot.version}</version>
+            <!-- Auto-configures the Netty gRPC server on port 9090.
+                 Scans for @GrpcService beans and registers them automatically.
+                 Integrates with Spring's dependency injection. -->
+        </dependency>
+
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-stub</artifactId>
+            <!-- Contains StreamObserver, the callback interface used in
+                 all gRPC service method signatures. Required at runtime
+                 even though it's generated at compile time. -->
+        </dependency>
+
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-protobuf</artifactId>
+            <!-- Bridges Protobuf serialization with gRPC transport.
+                 Without this, gRPC does not know how to serialize
+                 your proto-generated message types. -->
+        </dependency>
+
+        <dependency>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java</artifactId>
+            <version>${protobuf.version}</version>
+            <!-- Core Protobuf runtime. The protoc compiler generates
+                 classes that extend GeneratedMessageV3, which lives here. -->
+        </dependency>
+
+        <!-- ===== OBSERVABILITY ===== -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+            <!-- Exposes /actuator/prometheus endpoint for Prometheus scraping.
+                 Custom metrics defined in MetricsConfig will appear here. -->
+        </dependency>
+
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-tracing-bridge-otel</artifactId>
+            <!-- Bridges Micrometer Observation API to OpenTelemetry SDK.
+                 Propagates W3C TraceContext headers from Kafka records to
+                 MongoDB operations and gRPC calls. -->
+        </dependency>
+
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-exporter-otlp</artifactId>
+            <!-- Ships traces to the OTel Collector via OTLP/gRPC.
+                 The collector fans out to Tempo (traces) and Loki (logs). -->
+        </dependency>
+
+        <dependency>
+            <groupId>com.github.loki4j</groupId>
+            <artifactId>loki-logback-appender</artifactId>
+            <version>${loki4j.version}</version>
+            <!-- Logback appender that ships structured JSON log lines to
+                 Loki via HTTP. Configured in logback-spring.xml. -->
+        </dependency>
+
+        <!-- ===== CODE GENERATION ===== -->
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <dependency>
+            <groupId>org.mapstruct</groupId>
+            <artifactId>mapstruct</artifactId>
+            <version>${mapstruct.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.mapstruct</groupId>
+            <artifactId>mapstruct-processor</artifactId>
+            <version>${mapstruct.version}</version>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- ===== TESTING ===== -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka-test</artifactId>
+            <scope>test</scope>
+            <!-- EmbeddedKafkaBroker for unit tests that don't need
+                 Testcontainers Kafka. Faster startup but less realistic. -->
+        </dependency>
+
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+            <!-- Provides @Testcontainers (class-level) and @Container (field-level)
+                 annotations. Without this artifact:
+                   - @Testcontainers cannot be resolved → compile error
+                   - @Container cannot be resolved → compile error
+                 The testcontainers-bom in dependencyManagement pins the version;
+                 this entry adds the artifact to the compile classpath. -->
+        </dependency>
+
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>mongodb</artifactId>
+            <scope>test</scope>
+            <!-- Runs a real MongoDB container for repository integration tests.
+                 Aggregation pipeline behavior is database-version-dependent;
+                 testing against the real engine prevents false positives. -->
+        </dependency>
+
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>kafka</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>net.devh</groupId>
+            <artifactId>grpc-client-spring-boot-starter</artifactId>
+            <version>${grpc-spring-boot.version}</version>
+            <scope>test</scope>
+            <!-- Used only in integration tests to create a gRPC client stub
+                 that connects to the in-process server. -->
+        </dependency>
+
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-testing</artifactId>
+            <scope>test</scope>
+            <!-- GrpcServerRule and InProcessServerBuilder for unit testing
+                 gRPC services without a real network socket. -->
+        </dependency>
+
+        <!-- javax.annotation.Generated is used by the grpc-java generated stubs
+             but was removed from the JDK default classpath in Java 9+. -->
+        <dependency>
+            <groupId>javax.annotation</groupId>
+            <artifactId>javax.annotation-api</artifactId>
+            <version>1.3.2</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <extensions>
+            <!-- Detects OS/architecture so protoc and grpc-java plugin
+                 download the correct binary for the current machine.
+                 Without this, ${os.detected.classifier} is undefined. -->
+            <extension>
+                <groupId>kr.motd.maven</groupId>
+                <artifactId>os-maven-plugin</artifactId>
+                <version>1.7.1</version>
+            </extension>
+        </extensions>
+
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <excludes>
+                        <exclude>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                        </exclude>
+                    </excludes>
+                </configuration>
+            </plugin>
+
+            <!-- Protobuf compilation: two goals run during generate-sources.
+                 'compile' generates Java message classes from .proto files.
+                 'compile-custom' generates gRPC service stubs (the *Grpc.java files)
+                 using the grpc-java protoc plugin. Both must run together. -->
+            <plugin>
+                <groupId>org.xolstice.maven.plugins</groupId>
+                <artifactId>protobuf-maven-plugin</artifactId>
+                <version>0.6.1</version>
+                <configuration>
+                    <!-- Download protoc matching the protobuf-java version.
+                         The classifier selects the OS-specific native binary. -->
+                    <protocArtifact>
+                        com.google.protobuf:protoc:${protobuf.version}:exe:${os.detected.classifier}
+                    </protocArtifact>
+                    <pluginId>grpc-java</pluginId>
+                    <!-- grpc-java protoc plugin generates the *ServiceImplBase
+                         abstract classes and *BlockingStub / *FutureStub classes. -->
+                    <pluginArtifact>
+                        io.grpc:protoc-gen-grpc-java:${grpc.version}:exe:${os.detected.classifier}
+                    </pluginArtifact>
+                    <clearOutputDirectory>false</clearOutputDirectory>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>compile-protobuf</id>
+                        <goals>
+                            <!-- Generates message classes (SaleStatSnapshot.java, etc.) -->
+                            <goal>compile</goal>
+                        </goals>
+                        <configuration>
+                            <!-- Explicit output directory for message classes. -->
+                            <outputDirectory>${project.build.directory}/generated-sources/protobuf/java</outputDirectory>
+                            <clearOutputDirectory>false</clearOutputDirectory>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>compile-grpc</id>
+                        <goals>
+                            <!-- Generates gRPC service stubs (AnalyticsServiceGrpc.java).
+                                 Uses the default output: .../protobuf/grpc-java -->
+                            <goal>compile-custom</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!-- Registers both protobuf output directories as compile source roots.
+                 The protobuf-maven-plugin registers outputDirectory automatically,
+                 but does NOT register pluginOutputDirectory (grpc-java stubs).
+                 Without this plugin:
+                   - javac cannot find AnalyticsServiceGrpc.java → compile error
+                   - The IDE marks all gRPC stub imports as unresolved
+                 build-helper runs at the generate-sources phase, immediately after
+                 protoc, so the directories exist before compilation begins. -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>build-helper-maven-plugin</artifactId>
+                <version>3.6.0</version>
+                <executions>
+                    <execution>
+                        <id>add-grpc-generated-sources</id>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>add-source</goal>
+                        </goals>
+                        <configuration>
+                            <sources>
+                                <!-- Message classes from 'compile' goal -->
+                                <source>${project.build.directory}/generated-sources/protobuf/java</source>
+                                <!-- gRPC stub classes from 'compile-custom' goal -->
+                                <source>${project.build.directory}/generated-sources/protobuf/grpc-java</source>
+                            </sources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <source>21</source>
+                    <target>21</target>
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                        </path>
+                        <path>
+                            <groupId>org.mapstruct</groupId>
+                            <artifactId>mapstruct-processor</artifactId>
+                            <version>${mapstruct.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>
