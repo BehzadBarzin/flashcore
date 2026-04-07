@@ -1,0 +1,127 @@
+spring:
+  application:
+    name: order-service
+
+  cloud:
+    vault:
+      host: vault
+      port: 8200
+      scheme: http
+      authentication: TOKEN
+      token: ${VAULT_TOKEN:root}
+      kv:
+        enabled: true
+        backend: secret
+        default-context: order-service
+    consul:
+      host: consul
+      port: 8500
+      discovery:
+        instance-id: ${spring.application.name}:${random.uuid}
+        health-check-path: /actuator/health
+        health-check-interval: 10s
+
+  jpa:
+    hibernate:
+      # validate: Hibernate checks entity-to-column mapping at startup.
+      # Liquibase owns all DDL — Hibernate must never modify schema.
+      ddl-auto: validate
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        jdbc:
+          batch_size: 25
+        order_inserts: true
+        order_updates: true
+
+  # Spring Boot's auto-configured DataSource is disabled because we
+  # wire three custom ShardDataSources manually in ShardDataSourceConfig.
+  # Without this exclusion, Spring Boot tries to auto-configure a DataSource
+  # from spring.datasource.* — which doesn't exist — and fails at startup.
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+      - org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration
+      - org.springframework.boot.autoconfigure.liquibase.LiquibaseAutoConfiguration
+
+  # Liquibase auto-configuration is also disabled (excluded above)
+  # because we run per-shard migrations manually via LiquibaseShardConfig.
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: 6379
+      password: ${vault:secret/order-service/redis#password}
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:kafka-0:9092,kafka-1:9092,kafka-2:9092}
+    producer:
+      # Transactional ID prefix: each producer instance appends its
+      # pod hostname to this prefix, making it unique per replica.
+      # Uniqueness is required: two producers with the same transactionalId
+      # cannot coexist — the newer one fences the older one.
+      transaction-id-prefix: order-service-tx-
+      acks: all  # wait for ALL in-sync replicas to acknowledge
+      # Idempotent producer: broker deduplicates retries from this producer.
+      # Requires acks=all and retries > 0 (both set implicitly by enable.idempotence).
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5  # max 5 concurrent requests per broker connection
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+
+# Shard DataSource configuration.
+# Credentials come from Vault; host/port are environment variables
+# set per-environment (local Docker Compose vs Kubernetes).
+app:
+  datasource:
+    shard0:
+      url: jdbc:postgresql://${SHARD0_HOST:localhost}:5433/orders_shard0
+      username: ${vault:secret/order-service/db#username}
+      password: ${vault:secret/order-service/db#password}
+    shard1:
+      url: jdbc:postgresql://${SHARD1_HOST:localhost}:5434/orders_shard1
+      username: ${vault:secret/order-service/db#username}
+      password: ${vault:secret/order-service/db#password}
+    shard2:
+      url: jdbc:postgresql://${SHARD2_HOST:localhost}:5435/orders_shard2
+      username: ${vault:secret/order-service/db#username}
+      password: ${vault:secret/order-service/db#password}
+  jwt:
+    secret: ${vault:secret/shared/jwt#secret}
+  idempotency:
+    # How long idempotency keys are stored in Redis.
+    # 24 hours: long enough to cover any retry window a client would use.
+    # Shorter = clients can create duplicate orders by retrying after TTL expires.
+    # Longer = more Redis memory consumed.
+    ttl-hours: 24
+
+server:
+  port: 8084
+
+spring.threads.virtual.enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  metrics:
+    export:
+      otlp:
+        url: http://otel-collector:4318/v1/metrics
+        step: 10s
+  tracing:
+    sampling:
+      probability: 1.0
+    exporter:
+      otlp:
+        endpoint: http://otel-collector:4318
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} [%thread] [traceId=%X{traceId}] %-5level %logger{36} - %msg%n"
+  level:
+    com.flashcore: DEBUG
+    org.springframework.kafka: INFO
+    org.springframework.security: INFO

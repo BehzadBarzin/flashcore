@@ -1,0 +1,127 @@
+# db/changelog/shard0/db.changelog-shard0.yaml
+# (Copy to shard1 and shard2 directories — content is identical)
+databaseChangeLog:
+  - changeSet:
+      id: shard-V1__create_order_sequence
+      author: flashcore
+      changes:
+        - createSequence:
+            sequenceName: order_id_seq
+            startValue: 1
+            incrementBy: 50
+
+  - changeSet:
+      id: shard-V1__create_orders_table
+      author: flashcore
+      preConditions:
+        - onFail: MARK_RAN
+          not:
+            tableExists:
+              tableName: orders
+      changes:
+        - createTable:
+            tableName: orders
+            columns:
+              - column:
+                  name: id
+                  type: BIGINT
+                  constraints:
+                    primaryKey: true
+                    nullable: false
+              - column:
+                  name: user_id
+                  type: BIGINT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: product_id
+                  type: BIGINT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: quantity
+                  type: INTEGER
+                  constraints:
+                    nullable: false
+              - column:
+                  name: unit_price
+                  type: DECIMAL(12,2)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: total_price
+                  type: DECIMAL(12,2)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: status
+                  type: VARCHAR(30)
+                  defaultValue: PENDING
+                  constraints:
+                    nullable: false
+              - column:
+                  name: idempotency_key
+                  type: VARCHAR(64)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: created_at
+                  type: TIMESTAMP WITH TIME ZONE
+                  constraints:
+                    nullable: false
+              - column:
+                  name: updated_at
+                  type: TIMESTAMP WITH TIME ZONE
+                  constraints:
+                    nullable: false
+              - column:
+                  name: expires_at
+                  type: TIMESTAMP WITH TIME ZONE
+              - column:
+                  name: version
+                  type: BIGINT
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+      rollback:
+        - dropTable:
+            tableName: orders
+
+  - changeSet:
+      id: shard-V1__create_orders_indexes
+      author: flashcore
+      changes:
+        - createIndex:
+            indexName: idx_orders_user_id
+            tableName: orders
+            columns:
+              - column:
+                  name: user_id
+        # Unique constraint on idempotency_key per shard:
+        # prevents two orders on the same shard with the same key
+        # (belt-and-suspenders alongside the Redis check).
+        - createIndex:
+            indexName: idx_orders_idempotency_key
+            tableName: orders
+            columns:
+              - column:
+                  name: idempotency_key
+            unique: true
+        - createIndex:
+            indexName: idx_orders_status_expires
+            tableName: orders
+            columns:
+              - column:
+                  name: status
+              - column:
+                  name: expires_at
+      rollback:
+        - dropIndex:
+            indexName: idx_orders_user_id
+            tableName: orders
+        - dropIndex:
+            indexName: idx_orders_idempotency_key
+            tableName: orders
+        - dropIndex:
+            indexName: idx_orders_status_expires
+            tableName: orders
