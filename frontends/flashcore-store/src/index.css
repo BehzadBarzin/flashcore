@@ -1,0 +1,26 @@
+/* src/index.css */
+/*
+  Tailwind v4 entry point.
+  @import "tailwindcss" replaces the v3 @tailwind base/components/utilities directives.
+  The @tailwindcss/vite plugin processes this file and generates all utility classes.
+  Custom design tokens are defined with @theme — these become CSS custom properties
+  and are available as Tailwind utilities (e.g., bg-brand-500, text-flash-600).
+*/
+@import "tailwindcss";
+
+@theme {
+  --color-brand-50: #fff7ed;
+  --color-brand-100: #ffedd5;
+  --color-brand-500: #f97316;
+  --color-brand-600: #ea580c;
+  --color-brand-700: #c2410c;
+
+  --color-flash-50: #fef2f2;
+  --color-flash-500: #ef4444;
+  --color-flash-600: #dc2626;
+
+  --font-sans: "Inter", system-ui, sans-serif;
+
+  --radius-xl: 0.75rem;
+  --radius-2xl: 1rem;
+}
