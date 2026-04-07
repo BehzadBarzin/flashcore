@@ -1,0 +1,147 @@
+# application.yml — Product Service
+#
+# Properties prefixed with ${vault:...} are injected by Spring Cloud Vault
+# at startup. Vault reads secrets from the path secret/product-service.
+# If Vault is unreachable at startup, the application refuses to start —
+# this is intentional: running with missing secrets is worse than not running.
+
+spring:
+  application:
+    name: product-service
+
+  # --- Spring Cloud Vault ---
+  cloud:
+    vault:
+      host: vault
+      port: 8200
+      scheme: http
+      authentication: TOKEN
+      # In production, replace TOKEN auth with Kubernetes or AppRole auth.
+      # TOKEN auth is only safe in local dev where the token never leaves
+      # the private network.
+      token: ${VAULT_TOKEN:root}
+      kv:
+        enabled: true
+        backend: secret
+        default-context: product-service
+    consul:
+      host: consul
+      port: 8500
+      discovery:
+        instance-id: ${spring.application.name}:${random.uuid}
+        health-check-path: /actuator/health
+        health-check-interval: 10s
+
+  # --- Database ---
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:5432/product_db
+    username: ${vault:secret/product-service/db#username}
+    password: ${vault:secret/product-service/db#password}
+    hikari:
+      # Maximum connections in the pool. The formula for OLTP:
+      # ((num_cores * 2) + effective_spindle_count). For a 4-core PG host: ~10.
+      # Going higher than the DB can handle causes queuing at the DB driver
+      # level, not faster throughput — you just move the bottleneck.
+      maximum-pool-size: 10
+      minimum-idle: 5
+      # If a connection cannot be obtained within 3 seconds, throw immediately.
+      # A 30-second default here means a slow DB cascades into slow HTTP responses
+      # across the fleet — 3s is the right timeout to fail fast.
+      connection-timeout: 3000
+      # Detect connections leaked by code that forgets to close ResultSets.
+      # 60s is generous — any legitimate query should complete well under this.
+      leak-detection-threshold: 60000
+
+  jpa:
+    hibernate:
+      # validate: Hibernate checks that entity fields match DB columns on startup.
+      # It does NOT modify the schema — Liquibase owns schema changes.
+      # Using 'create' or 'update' here would let Hibernate shadow Liquibase,
+      # causing divergence between schema history and actual state.
+      ddl-auto: validate
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        # Batch inserts: group up to 25 INSERT statements into a single
+        # round-trip. Critical for bulk operations (product import jobs).
+        jdbc:
+          batch_size: 25
+        order_inserts: true
+        order_updates: true
+        # Show SQL in logs during development; disable in production or
+        # your log volume becomes dominated by SQL noise.
+        show_sql: false
+        format_sql: false
+
+  liquibase:
+    change-log: classpath:db/changelog/db.changelog-master.yaml
+    enabled: true
+
+  # --- Redis / Redisson ---
+  # redisson-spring-boot-starter reads this block to auto-configure a
+  # RedissonClient bean. The 'single-server' mode is correct for one Redis
+  # node. In production you'd use 'cluster' mode pointing to all Redis cluster
+  # nodes. Sentinel mode is for HA without clustering.
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: 6379
+      password: ${vault:secret/product-service/redis#password}
+
+  # Spring Cache abstraction — tells Spring which CacheManager to use.
+  # 'redis' here means Spring's auto-configured RedisCacheManager.
+  # We override this with a custom RedisCacheConfig for per-cache TTL control.
+  cache:
+    type: redis
+
+# --- Security ---
+app:
+  jwt:
+    # The signing key is retrieved from Vault, not hardcoded.
+    # The product service only VALIDATES tokens — it never issues them.
+    # The same key must be used as in auth-service (Chapter 3).
+    secret: ${vault:secret/shared/jwt#secret}
+
+# --- Server ---
+server:
+  port: 8082
+  # Virtual threads: enabled at the Tomcat level, not per-endpoint.
+  # This replaces the bounded thread pool (default 200 threads) with
+  # a virtually unlimited pool of lightweight virtual threads (Java 21+).
+  # Safe for I/O-bound services like this one. Do NOT enable for CPU-bound
+  # work (e.g. image processing) — virtual threads don't parallelize CPU.
+  tomcat:
+    threads:
+      max: 200  # ignored when virtual threads are enabled; kept as fallback
+
+spring.threads.virtual.enabled: true
+
+# --- Actuator / Observability ---
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  metrics:
+    export:
+      otlp:
+        url: http://otel-collector:4318/v1/metrics
+        step: 10s
+  tracing:
+    sampling:
+      probability: 1.0   # 100% sampling in dev; lower to 0.05–0.1 in production
+    exporter:
+      otlp:
+        endpoint: http://otel-collector:4318
+
+logging:
+  pattern:
+    # Include traceId and spanId in every log line.
+    # Micrometer tracing MDC bridge populates these automatically when
+    # a trace context is active. Without this, log lines are not correlatable
+    # with Tempo traces — you'd have to guess which logs belong to which request.
+    console: "%d{yyyy-MM-dd HH:mm:ss} [%thread] [traceId=%X{traceId}] [spanId=%X{spanId}] %-5level %logger{36} - %msg%n"
+  level:
+    com.flashcore: DEBUG
+    org.springframework.cache: TRACE   # shows cache hit/miss events during dev
+    org.springframework.security: INFO

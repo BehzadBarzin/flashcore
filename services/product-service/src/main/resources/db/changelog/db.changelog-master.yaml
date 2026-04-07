@@ -1,0 +1,8 @@
+# This is the Liquibase master changelog. It only contains include directives.
+# NEVER put changesets directly in the master file — it becomes an unreadable
+# monolith. Each migration is a separate file with a clear versioned name.
+databaseChangeLog:
+  - include:
+      file: db/changelog/changes/V1__create_products_table.yaml
+  - include:
+      file: db/changelog/changes/V2__add_fulltext_index.yaml

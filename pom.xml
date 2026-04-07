@@ -24,6 +24,7 @@
 	<modules>
 		<module>services/auth-service</module>
 		<module>services/api-gateway</module>
+		<module>services/product-service</module>
 	</modules>
 
 	<properties>

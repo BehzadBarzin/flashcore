@@ -1,0 +1,127 @@
+databaseChangeLog:
+  - changeSet:
+      id: V1__create_product_id_sequence
+      author: flashcore
+      changes:
+        - createSequence:
+            sequenceName: product_id_seq
+            startValue: 1
+            # incrementBy matches Hibernate's allocationSize in @SequenceGenerator.
+            # If these values differ, Hibernate pre-allocates more IDs than exist
+            # in the DB sequence, causing unique constraint violations.
+            incrementBy: 50
+            minValue: 1
+
+  - changeSet:
+      id: V1__create_products_table
+      author: flashcore
+      # preconditions prevent the changeset from running if the table already
+      # exists (e.g. on a re-run against a partially migrated DB).
+      # onFail: MARK_RAN means Liquibase records it as run without executing,
+      # preserving the changelog integrity.
+      preConditions:
+        - onFail: MARK_RAN
+          not:
+            tableExists:
+              tableName: products
+      changes:
+        - createTable:
+            tableName: products
+            columns:
+              - column:
+                  name: id
+                  type: BIGINT
+                  constraints:
+                    primaryKey: true
+                    nullable: false
+              - column:
+                  name: name
+                  type: VARCHAR(200)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: description
+                  type: TEXT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: sku
+                  type: VARCHAR(50)
+                  constraints:
+                    nullable: false
+                    unique: true
+              - column:
+                  name: price
+                  type: DECIMAL(12,2)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: flash_sale_price
+                  type: DECIMAL(12,2)
+              - column:
+                  name: flash_sale_active
+                  type: BOOLEAN
+                  defaultValueBoolean: false
+                  constraints:
+                    nullable: false
+              - column:
+                  name: category_id
+                  type: BIGINT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: active
+                  type: BOOLEAN
+                  defaultValueBoolean: true
+                  constraints:
+                    nullable: false
+              - column:
+                  name: image_url
+                  type: VARCHAR(500)
+              - column:
+                  name: search_vector
+                  # tsvector is a PostgreSQL-native type — Liquibase passes
+                  # this string directly to the DDL without interpretation.
+                  type: tsvector
+              - column:
+                  name: created_at
+                  type: TIMESTAMP WITH TIME ZONE
+                  constraints:
+                    nullable: false
+              - column:
+                  name: updated_at
+                  type: TIMESTAMP WITH TIME ZONE
+                  constraints:
+                    nullable: false
+              - column:
+                  name: version
+                  type: BIGINT
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+      rollback:
+        - dropTable:
+            tableName: products
+
+  - changeSet:
+      id: V1__create_composite_index
+      author: flashcore
+      changes:
+        - createIndex:
+            indexName: idx_products_category_active_price
+            tableName: products
+            columns:
+              - column:
+                  name: category_id
+              - column:
+                  name: active
+              - column:
+                  # DESC because the most common sort is "cheapest first"
+                  # (ASC) for regular browsing and "most expensive first"
+                  # (DESC) for flash sales. We store ASC here; PostgreSQL
+                  # can scan an ASC index backwards for DESC queries efficiently.
+                  name: price
+      rollback:
+        - dropIndex:
+            indexName: idx_products_category_active_price
+            tableName: products

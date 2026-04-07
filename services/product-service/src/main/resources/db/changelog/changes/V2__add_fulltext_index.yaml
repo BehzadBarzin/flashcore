@@ -1,0 +1,86 @@
+# Full-text search setup requires two things:
+# 1. A GIN index on the search_vector column (makes tsquery lookups O(log n))
+# 2. A trigger that keeps search_vector in sync with name and description
+#    on every INSERT and UPDATE.
+#
+# Why a trigger instead of always calling to_tsvector() in the query?
+# Because calling to_tsvector() at query time means computing the vector
+# for every row in the table on every search — that defeats the entire purpose
+# of the GIN index. The index only accelerates lookups against a stored tsvector.
+# The trigger moves the expensive to_tsvector() computation to write time,
+# where it happens once per row change, not once per search.
+
+databaseChangeLog:
+  - changeSet:
+      id: V2__create_search_vector_gin_index
+      author: flashcore
+      changes:
+        - sql:
+            # GIN = Generalized Inverted Index.
+            # It maps each lexeme to a list of document IDs containing it.
+            # This is the correct index type for tsvector — btree is wrong here
+            # (btree orders values, but tsvector containment can't be ordered).
+            sql: >
+              CREATE INDEX idx_products_search_vector
+              ON products USING GIN(search_vector);
+      rollback:
+        - sql:
+            sql: DROP INDEX IF EXISTS idx_products_search_vector;
+
+  - changeSet:
+      id: V2__create_search_vector_trigger_function
+      author: flashcore
+      changes:
+        - sql:
+            # setweight() assigns importance: 'A' (highest) to the name,
+            # 'B' to the description. This affects ts_rank() scoring —
+            # a match in the product name scores higher than a match in
+            # the description, which is the intuitive behavior for search.
+            #
+            # 'english' is the text search configuration: it applies English
+            # stop words, stemming rules (Porter stemmer), and normalization.
+            # For multi-language catalogs you'd use 'simple' or a language
+            # detected from a locale column.
+            sql: >
+              CREATE OR REPLACE FUNCTION products_search_vector_update()
+              RETURNS trigger AS $$
+              BEGIN
+                NEW.search_vector :=
+                  setweight(to_tsvector('english', coalesce(NEW.name, '')), 'A') ||
+                  setweight(to_tsvector('english', coalesce(NEW.description, '')), 'B');
+                RETURN NEW;
+              END;
+              $$ LANGUAGE plpgsql;
+      rollback:
+        - sql:
+            sql: DROP FUNCTION IF EXISTS products_search_vector_update();
+
+  - changeSet:
+      id: V2__create_search_vector_trigger
+      author: flashcore
+      changes:
+        - sql:
+            sql: >
+              CREATE TRIGGER products_search_vector_trigger
+              BEFORE INSERT OR UPDATE ON products
+              FOR EACH ROW EXECUTE FUNCTION products_search_vector_update();
+      rollback:
+        - sql:
+            sql: DROP TRIGGER IF EXISTS products_search_vector_trigger ON products;
+
+  - changeSet:
+      id: V2__backfill_search_vector
+      author: flashcore
+      changes:
+        - sql:
+            # Populates search_vector for any rows that existed before this
+            # migration (e.g. if migrating a pre-existing table).
+            # On an empty table this is a no-op.
+            sql: >
+              UPDATE products
+              SET search_vector =
+                setweight(to_tsvector('english', coalesce(name, '')), 'A') ||
+                setweight(to_tsvector('english', coalesce(description, '')), 'B');
+      rollback:
+        - sql:
+            sql: UPDATE products SET search_vector = NULL;
