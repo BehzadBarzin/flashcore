@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html xmlns:th="<http://www.thymeleaf.org>" lang="en">
+<head>
+    <meta charset="UTF-8"/>
+    <title>Order Confirmed</title>
+    <style>
+        body { font-family: Arial, sans-serif; background: #f5f5f5; margin: 0; padding: 20px; }
+        .container { max-width: 600px; margin: 0 auto; background: white;
+                     border-radius: 8px; padding: 32px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+        .header { background: #16a34a; color: white; padding: 20px;
+                  border-radius: 8px 8px 0 0; text-align: center; }
+        .checkmark { font-size: 48px; text-align: center; margin: 20px 0; }
+        .order-box { background: #f0fdf4; border-left: 4px solid #16a34a;
+                     padding: 16px; margin: 20px 0; border-radius: 4px; }
+        .footer { text-align: center; color: #888; font-size: 12px; margin-top: 24px; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="header">
+        <h1>FlashCore</h1>
+        <p>Order Confirmed!</p>
+    </div>
+
+    <div class="checkmark">✅</div>
+
+    <p>Great news — your order has been <strong>confirmed</strong> and payment processed.</p>
+
+    <div class="order-box">
+        <p><strong>Order ID:</strong>
+            <span th:text="${orderId}">12345</span></p>
+        <p><strong>Total Charged:</strong>
+            <span th:text="'$' + ${#numbers.formatDecimal(totalPrice, 1, 2)}">
+                 $99.99
+               </span></p>
+    </div>
+
+    <div class="footer">
+        <p>FlashCore Inc. &bull; 123 Commerce St &bull; Toronto, ON</p>
+    </div>
+</div>
+</body>
+</html>

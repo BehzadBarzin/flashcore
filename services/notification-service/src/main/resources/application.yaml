@@ -1,0 +1,122 @@
+spring:
+  application:
+    name: notification-service
+
+  cloud:
+    vault:
+      host: vault
+      port: 8200
+      scheme: http
+      authentication: TOKEN
+      token: ${VAULT_TOKEN:root}
+      kv:
+        enabled: true
+        backend: secret
+        default-context: notification-service
+    consul:
+      host: consul
+      port: 8500
+      discovery:
+        instance-id: ${spring.application.name}:${random.uuid}
+        health-check-path: /actuator/health
+        health-check-interval: 10s
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:kafka-0:9092,kafka-1:9092,kafka-2:9092}
+    consumer:
+      group-id: notification-service
+      # earliest: on first startup (no committed offset), read from the
+      # beginning of the topic. This ensures no events are missed when the
+      # service is deployed for the first time.
+      # latest: only read messages produced AFTER the consumer started.
+      # For notification use case, "earliest" is correct — we want to process
+      # any orders created while we were being deployed.
+      auto-offset-reset: earliest
+      # Disable auto-commit: we commit offsets manually AFTER successful
+      # email send, not before. This guarantees at-least-once delivery.
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        # Only deserialize trusted classes — prevents deserialization attacks
+        # where a producer sends a crafted payload of a dangerous class.
+        spring.json.trusted.packages: "com.flashcore.notification.dto"
+        # read_committed: skip messages from aborted Kafka transactions.
+        # Without this, messages from rolled-back order-service transactions
+        # (e.g. DB write succeeded but Kafka transaction aborted on rollback)
+        # would still be consumed and produce spurious notification emails.
+        isolation.level: read_committed
+        # Max poll records: how many records to fetch per poll loop.
+        # Lower values reduce the risk of session timeout during slow processing
+        # (if processing 500 records takes longer than max.poll.interval.ms,
+        # Kafka thinks the consumer is dead and triggers a rebalance).
+        max.poll.records: 10
+        # Max poll interval: maximum time between polls before Kafka considers
+        # the consumer dead. Must be greater than the time to process
+        # max.poll.records records. 30s × 10 records = safe margin.
+        max.poll.interval.ms: 300000  # 5 minutes
+
+  mail:
+    host: ${SMTP_HOST:localhost}
+    port: ${SMTP_PORT:587}
+    username: ${vault:secret/notification-service/smtp#username}
+    password: ${vault:secret/notification-service/smtp#password}
+    properties:
+      mail.smtp.auth: true
+      mail.smtp.starttls.enable: true
+      # Connection timeout: fail fast if SMTP server is unreachable
+      mail.smtp.connectiontimeout: 5000
+      mail.smtp.timeout: 10000
+      mail.smtp.writetimeout: 10000
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: 6379
+      password: ${vault:secret/notification-service/redis#password}
+
+  thymeleaf:
+    # Disable caching in dev so template changes take effect immediately.
+    # In production, cache=true is critical for performance —
+    # template parsing is expensive (regex, DOM building).
+    cache: true
+    prefix: classpath:/templates/
+    suffix: .html
+
+app:
+  jwt:
+    secret: ${vault:secret/shared/jwt#secret}
+  mail:
+    from: noreply@flashcore.com
+    from-name: FlashCore
+  notification:
+    # How long we remember "email already sent for this orderId".
+    # Must be longer than Kafka's maximum message retention period
+    # to guarantee idempotency across all possible replays.
+    deduplication-ttl-hours: 72
+
+server:
+  port: 8085
+
+spring.threads.virtual.enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  metrics:
+    export:
+      otlp:
+        url: http://otel-collector:4318/v1/metrics
+        step: 10s
+  tracing:
+    sampling:
+      probability: 1.0
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} [%thread] [traceId=%X{traceId}] %-5level %logger{36} - %msg%n"
+  level:
+    com.flashcore: DEBUG
+    org.springframework.kafka: INFO
