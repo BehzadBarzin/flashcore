@@ -65,6 +65,12 @@ public class GatewayRoutesConfig {
                 // ── Product Service ────────────────────────────────────────────────────
                 .route("product-service", r -> r
                         .path("/api/products/**")
+                        // .and() is only available on PredicateSpec, which is what .path()
+                        // returns. It combines predicates with a logical AND so both must
+                        // match for this route to be selected.
+                        // Only cache GET requests — POST/PUT/DELETE must always reach the
+                        // service to avoid returning a stale cached response for mutations.
+                        .and().method(HttpMethod.GET)
                         .filters(f -> f
                                 .circuitBreaker(config -> config
                                         .setName("product-service")
@@ -78,9 +84,6 @@ public class GatewayRoutesConfig {
                                         java.time.Duration.ofSeconds(30),
                                         org.springframework.util.unit.DataSize.ofMegabytes(10))
                         )
-                        .and()
-                        // Only cache GET requests — POST/PUT/DELETE must always reach the service
-                        .method(HttpMethod.GET)
                         .uri("lb://product-service")
                 )
 
